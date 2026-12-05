@@ -18,11 +18,13 @@ describe('production shrinkwrap generation', () => {
     }
   });
 
-  test('declares TypeBox as the only optional Pi runtime peer', () => {
+  test('declares the Pi-hosted TUI and TypeBox as optional runtime peers', () => {
     const manifest = require('../package.json');
 
-    expect(manifest.peerDependencies).toEqual({ typebox: '*' });
-    expect(manifest.peerDependenciesMeta).toEqual({ typebox: { optional: true } });
+    expect(manifest.peerDependencies).toEqual({ '@earendil-works/pi-tui': '*', typebox: '*' });
+    expect(manifest.peerDependenciesMeta).toEqual({
+      '@earendil-works/pi-tui': { optional: true }, typebox: { optional: true },
+    });
   });
 
   test('installs TypeBox for Pi extension tests as a development dependency', () => {

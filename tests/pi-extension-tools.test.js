@@ -22,6 +22,7 @@ const ORDINARY_WRITE_TOOLS = [
 const BULK_WRITE_TOOLS = [
   'confluence_copy_tree_preview', 'confluence_copy_tree',
   'confluence_versions_purge_preview', 'confluence_versions_purge',
+  'confluence_trash_pages_preview', 'confluence_trash_pages',
 ];
 
 const VALID_WRITE_ENV = Object.freeze({
@@ -95,6 +96,9 @@ function identify(args) {
     'version-delete': 'confluence_version_delete',
   };
   let toolName = map[command] || command;
+  if (['trash-page-inspect', 'trash-page-execute', 'trash-page-status'].includes(command)) {
+    return { toolName: command, id: args.at(-1), command };
+  }
   if (command === 'copy-tree') {
     toolName = args.includes('--dry-run') ? 'confluence_copy_tree_preview' : 'confluence_copy_tree';
   }
@@ -138,7 +142,20 @@ async function runCommand(options) {
     const phase = allWriteTools.has(setting('toolName')) ? 'preflight' : 'read';
     events.push(phase + ':' + info.toolName + ':' + info.id);
     let json;
-    if (info.toolName === 'confluence_info') {
+    if (info.toolName === 'trash-page-status') {
+      const blocked = [setting('unknownId'), setting('malformedId'), setting('uncertainReply')?.id].includes(info.id);
+      json = blocked ? { id: info.id, state: 'unverified', reason: 'STATUS_HTTP_ERROR', httpStatus: 403 }
+        : { id: info.id, state: 'trashed' };
+    } else if (info.toolName === 'trash-page-inspect') {
+      const failure = setting('trashInspectionError');
+      if (failure) throw Object.assign(new Error('private response marker'), { code: 'CLI_FAILED', stderr: JSON.stringify(failure) });
+      json = {
+        id: info.id, title: setting('pageTitle', 'Mock leaf ' + info.id), spaceKey: setting('pageSpace', 'ENG'),
+        parentId: '987', version: 7, instance: setting('instance', 'a'.repeat(64)), apiBase: 'c'.repeat(64),
+        expected: setting('expected', '9'.repeat(64)), childIds: [],
+        ...setting('trashTree', {})[info.id],
+      };
+    } else if (info.toolName === 'confluence_info') {
       json = page(info.id);
     } else if (info.toolName === 'confluence_comment_lookup') {
       json = {
@@ -184,6 +201,13 @@ async function runCommand(options) {
   }
 
   events.push('mutation:' + info.toolName + ':' + info.id);
+  if (info.toolName === 'trash-page-execute') {
+    if (setting('unknownId') === info.id) throw Object.assign(new Error('private CLI timeout payload'), { code: 'UNKNOWN_RESULT', reason: 'CLI_DEADLINE' });
+    const json = setting('uncertainReply')?.id === info.id ? setting('uncertainReply')
+      : { id: setting('malformedId') === info.id ? '0' : info.id, dispatch: setting('failedId') === info.id ? 'not_sent' : 'sent',
+        ...(setting('failedId') === info.id ? { reason: 'TARGET_CHANGED' } : { httpStatus: 204 }) };
+    return { json, stdout: JSON.stringify(json), stderr: '', truncated: false };
+  }
   if (setting('mutationFails')) {
     const error = new Error('Confluence CLI failed: token=' + setting('secret') + ' server rejected update');
     error.code = setting('mutationErrorCode', 'CLI_FAILED');
@@ -199,6 +223,25 @@ async function runCommand(options) {
 
 function makeUi(controller) {
   return {
+    custom(factory) {
+      events.push('picker');
+      return new Promise(resolve => {
+        const view = factory({ terminal: { rows: 40 }, requestRender() {} }, null, null, resolve);
+        const selected = setting('selectRows', []);
+        for (let i = 0; i <= Math.max(-1, ...selected); i++) {
+          if (i > 0) view.handleInput('down');
+          if (selected.includes(i)) view.handleInput('space');
+        }
+        if (!selected.length) { view.handleInput('escape'); return; }
+        view.handleInput('enter');
+        const shown = view.render(160).find(line => line.startsWith('Type exactly: '));
+        if (!shown) throw new Error('Review phrase not displayed');
+        if (setting('abortInConfirm')) { controller.abort(); return; }
+        nowValue = setting('nowAfterPicker', nowValue);
+        view.handleInput(shown.slice('Type exactly: '.length));
+        view.handleInput('enter');
+      });
+    },
     async confirm(title, message) {
       events.push('confirm:' + message);
       if (setting('mutateEnvOnConfirm')) env.CONFLUENCE_PI_WRITES = '';
@@ -207,19 +250,20 @@ function makeUi(controller) {
       if (setting('abortInConfirm')) controller.abort();
       return setting('confirmResult', undefined) !== undefined ? setting('confirmResult') : true;
     },
-    async input(message, placeholder) {
+    async input(message) {
       if (setting('recordInputMessage')) events.push('input-message:' + message);
-      events.push('input:' + placeholder);
+      const prompt = message.split('\n').find((line) => line.startsWith('Type exactly: '));
+      events.push('input:' + prompt);
       if (setting('mutateEnvOnConfirm')) env.CONFLUENCE_PI_WRITES = '';
       if (setting('maxBodyBytesOnConfirm')) env.CONFLUENCE_PI_MAX_BODY_BYTES = String(setting('maxBodyBytesOnConfirm'));
       if (setting('mutateFileOnConfirm')) fs.writeFileSync(setting('mutateFileOnConfirm'), 'changed after confirmation');
       if (setting('abortInConfirm')) controller.abort();
-      return setting('inputResult', undefined) !== undefined ? setting('inputResult') : String(placeholder).replace('Type exactly: ', '');
+      return setting('inputResult', undefined) !== undefined ? setting('inputResult') : (prompt ?? '').replace('Type exactly: ', '');
     },
   };
 }
 
-const jiti = createJiti(import.meta.url);
+const jiti = createJiti(import.meta.url, { alias: { '@earendil-works/pi-tui': path.resolve('tests/fixtures/pi-tui.cjs') } });
 const extensionModule = await jiti.import(path.resolve(process.cwd(), '.pi/extensions/confluence-cli.ts'));
 const tools = [];
 extensionModule.createConfluenceExtension({ env, runCommand, now: () => nowValue, randomId: () => 'approval-id' })({
@@ -232,6 +276,7 @@ function resolveStepInput(input, previousResult) {
   if (resolved.approvalId === '$approvalId') {
     resolved.approvalId = previousResult?.details?.approvalId;
   }
+  if (resolved.previewId === '$previewId') resolved.previewId = previousResult?.details?.previewId;
   return resolved;
 }
 
@@ -243,11 +288,13 @@ async function executeStep(step, index, previousResult) {
   if (setting('abortBeforeExecute')) controller.abort();
   const ctx = {
     cwd,
+    mode: setting('mode', 'tui'),
     hasUI: setting('hasUI', true) !== false,
     ui: makeUi(controller),
   };
   try {
-    const stepResult = await tool.execute('call-' + (index + 1), resolveStepInput(step.input, previousResult), controller.signal, undefined, ctx);
+    const stepResult = await tool.execute('call-' + (index + 1), resolveStepInput(step.input, previousResult), controller.signal,
+      (update) => events.push('progress:' + update.content[0].text), ctx);
     return { result: stepResult, error: null };
   } catch (caught) {
     return { result: undefined, error: { name: caught.name, code: caught.code, message: caught.message } };
@@ -262,7 +309,7 @@ let lastApprovalResult;
 for (let index = 0; index < steps.length; index += 1) {
   const output = await executeStep(steps[index], index, lastApprovalResult);
   stepOutputs.push(output);
-  if (output.result?.details?.approvalId) lastApprovalResult = output.result;
+  if (output.result?.details?.approvalId || output.result?.details?.previewId) lastApprovalResult = output.result;
   result = output.result;
   error = output.error;
 }
@@ -309,17 +356,17 @@ test('registers exactly thirteen working read tools when writes are not enabled'
   const output = runHarness({ env: { CONFLUENCE_PI_WRITES: '', CONFLUENCE_PI_WRITE_SPACES: '' } });
 
   expect(output.registered).toEqual(READ_TOOLS);
-  expect(output.writeSchemas).toHaveLength(16);
+  expect(output.writeSchemas).toHaveLength(18);
   expect(output.registered).not.toContain('confluence_create');
   expect(output.registered).not.toContain('confluence_copy_tree_preview');
 });
 
-test('registers exactly sixteen write tools only under a valid write gate', () => {
+test('registers exactly eighteen write tools only under a valid write gate', () => {
   const output = runHarness({ env: VALID_WRITE_ENV });
 
   expect(output.registered).toEqual([...READ_TOOLS, ...ORDINARY_WRITE_TOOLS, ...BULK_WRITE_TOOLS]);
-  expect(output.registered).toHaveLength(29);
-  expect(output.writeSchemas).toHaveLength(16);
+  expect(output.registered).toHaveLength(31);
+  expect(output.writeSchemas).toHaveLength(18);
 });
 
 test('write schemas match real CLI location values and defer attachment count to runtime limits', () => {
@@ -768,6 +815,7 @@ test.each([
 
 test.each([
   ['missing UI', 'confluence_update', { pageId: '123', title: 'Release Notes v2' }, { hasUI: false }],
+  ['headless RPC with a UI bridge', 'confluence_update', { pageId: '123', title: 'Release Notes v2' }, { mode: 'rpc' }],
   ['cancelled confirmation', 'confluence_update', { pageId: '123', title: 'Release Notes v2' }, { confirmResult: false }],
   ['phrase mismatch', 'confluence_delete', { pageId: '123' }, { inputResult: 'delete page 123' }],
   ['aborted signal', 'confluence_update', { pageId: '123', title: 'Release Notes v2' }, { abortBeforeExecute: true }],
@@ -785,6 +833,122 @@ test.each([
   expect(output.result.content[0].text).toContain('No Confluence mutation was started.');
   expect(output.result.content[0].text).toContain(UNTRUSTED_PREFIX);
   expect(output.calls.some((call) => call.mutation)).toBe(false);
+});
+
+const trashPreview = { toolName: 'confluence_trash_pages_preview', input: { pageIds: ['123', '456', '789'] } };
+const trashExecute = { toolName: 'confluence_trash_pages', input: { previewId: '$previewId' }, selectRows: [0, 1, 2] };
+const trashWrites = (output) => output.events.filter(event => event.startsWith('mutation:trash-page-execute:'));
+
+test.each([
+  ['SERVER_INFO_HTTP', 404, 'could not read Data Center server information (HTTP 404)'],
+  ['PAGE_METADATA_INVALID', 204, 'could not verify page identity or status'],
+  ['CHILD_PAGINATION_INVALID', null, 'could not verify child page pagination'],
+  ['CHILDREN_HTTP', '404', 'could not read child pages'],
+  ['constructor', 500, 'could not verify a current Data Center page'],
+])('preview reports only the allowlisted %s diagnostic and stops at the first page', (code, status, message) => {
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [{ ...trashPreview,
+    trashInspectionError: { code, status, error: 'private response marker', details: 'private response marker' },
+  }] });
+  expect(output.result).toBeUndefined();
+  expect(output.error).toMatchObject({ code: 'TRASH_TARGET_UNVERIFIED', message: `Page 123: ${message}. No changes made.` });
+  expect(output.events).toEqual(['preflight:trash-page-inspect:123']);
+});
+
+test('the real picker approves the selected subtree in child-first order', () => {
+  const output = runHarness({
+    env: VALID_WRITE_ENV, steps: [trashPreview, trashExecute],
+    trashTree: { '123': { childIds: ['456'] }, '456': { parentId: '123', childIds: ['789'] }, '789': { parentId: '456' } },
+  });
+  expect(output.error).toBeNull();
+  expect(output.events.filter(event => /^(mutation:trash-page-execute:|preflight:trash-page-status:)/.test(event))).toEqual([
+    'mutation:trash-page-execute:789', 'preflight:trash-page-status:789', 'mutation:trash-page-execute:456', 'preflight:trash-page-status:456',
+    'mutation:trash-page-execute:123', 'preflight:trash-page-status:123',
+  ]);
+});
+
+test('batch trash writes only the checked rows and cannot reuse its preview', () => {
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [trashPreview, { ...trashExecute, selectRows: [0, 2] }, trashExecute] });
+  expect(output.stepOutputs[0].result.details.previewId).toBe('approval-id');
+  expect(output.events.slice(0, output.events.indexOf('picker'))).toEqual([
+    'preflight:trash-page-inspect:123', 'preflight:trash-page-inspect:456', 'preflight:trash-page-inspect:789',
+  ]);
+  expect(trashWrites(output)).toEqual(['mutation:trash-page-execute:123', 'mutation:trash-page-execute:789']);
+  expect(output.events).toContainEqual(expect.stringMatching(/^progress:2\/2 confirmed trashed · IDs: 123, 789/));
+  expect(output.stepOutputs[1].result.details.results).toMatchObject([{ id: '123', status: 'trashed' }, { id: '789', status: 'trashed' }]);
+  expect(output.calls.find(call => call.mutation).args).toContain('9'.repeat(64));
+  expect(output.error).toMatchObject({ code: 'UNKNOWN_APPROVAL' });
+});
+
+test.each([
+  [{ unknownId: '456' }, 'unknown'], [{ malformedId: '456' }, 'unknown'], [{ failedId: '456' }, 'failed'],
+])('batch stops at the first write with outcome %j', (patch, status) => {
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [trashPreview, { ...trashExecute, ...patch }] });
+  expect(output.result.isError).toBe(true);
+  expect(output.result.details.results).toMatchObject([
+    { id: '123', status: 'trashed', elapsedMs: expect.any(Number) }, { id: '456', status, elapsedMs: expect.any(Number) }, { id: '789', status: 'not attempted' },
+  ]);
+  expect(trashWrites(output)).toEqual(['mutation:trash-page-execute:123', 'mutation:trash-page-execute:456']);
+  const text = output.result.content[0].text;
+  if (patch.unknownId) expect(text).toMatch(/456: unknown.*CLI deadline/);
+  if (patch.malformedId) expect(text).toMatch(/456: unknown.*invalid or mismatched CLI result/i);
+  if (patch.failedId) expect(output.events).not.toContain('preflight:trash-page-status:456');
+  if (status === 'unknown') {
+    expect(text).toMatch(/verify.*456.*space tools.*trash/i);
+    expect(text).toContain('A 404 alone does not confirm trash.');
+  }
+  expect(text).not.toContain('private CLI timeout payload');
+});
+
+test.each([
+  ['HTTP_ERROR', 503, /DELETE HTTP 503/i],
+  ['raw secret response', '204', /could not verify page state.*403/i],
+])('batch reports an allowlisted reason and status without raw CLI output (%s)', (reason, httpStatus, rendered) => {
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [trashPreview, { ...trashExecute,
+    uncertainReply: { id: '123', dispatch: 'sent', reason, httpStatus, raw: 'raw secret response' },
+  }] });
+  expect(output.result.content[0].text).toMatch(rendered);
+  expect(JSON.stringify(output.result)).not.toContain('raw secret response');
+  expect(trashWrites(output)).toEqual(['mutation:trash-page-execute:123']);
+});
+
+test('a late unknown result and recovery guidance are visible without expanding the ledger', () => {
+  const pageIds = Array.from({ length: 13 }, (_, i) => String(100 + i));
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [
+    { ...trashPreview, input: { pageIds } },
+    { ...trashExecute, selectRows: pageIds.map((_, i) => i), unknownId: '111' },
+  ] });
+  const visible = output.result.content[0].text.split('\n').slice(0, 10).join('\n');
+  expect(visible).toContain('11 trashed · 0 failed · 1 unknown · 1 not attempted');
+  expect(visible).toMatch(/111: unknown.*CLI deadline/);
+  expect(visible).toContain('A 404 alone does not confirm trash.');
+  expect(output.result.details.results.map(row => row.id)).toEqual(pageIds);
+});
+
+test.each([
+  [{ mode: 'rpc' }, 'NO_UI'], [{ selectRows: [] }, 'CANCELLED'], [{ abortInConfirm: true }, 'CANCELLED'],
+  [{ nowAfterPicker: 301000 }, 'EXPIRED_APPROVAL'], [{ instance: 'b'.repeat(64) }, 'STALE_PREFLIGHT'],
+  [{ pageSpace: 'OPS' }, 'STALE_PREFLIGHT'], [{ expected: '5'.repeat(64) }, 'STALE_PREFLIGHT'],
+])('batch trash refuses to write when execution state is %j', (patch, code) => {
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [trashPreview, { ...trashExecute, ...patch }] });
+  expect(trashWrites(output)).toEqual([]);
+  expect(output.result?.details?.code ?? output.error?.code).toBe(code);
+});
+
+test('batch trash enforces explicit targets and forbids IDs at execution', () => {
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [
+    { ...trashPreview, input: { pageIds: ['123', '123'] } }, trashPreview,
+    { ...trashExecute, input: { previewId: '$previewId', pageIds: ['123'] } },
+  ] });
+  expect(output.stepOutputs[0].error).toMatchObject({ code: 'INVALID_TRASH_INPUT' });
+  expect(output.error).toMatchObject({ code: 'INVALID_APPROVAL_INPUT' });
+  expect(trashWrites(output)).toEqual([]);
+});
+
+test('batch preview refuses a disallowed space without opening a picker', () => {
+  const output = runHarness({ env: VALID_WRITE_ENV, steps: [{ ...trashPreview, pageSpace: 'OPS' }] });
+  expect(output.error).toMatchObject({ code: 'SPACE_NOT_ALLOWED' });
+  expect(output.events).not.toContain('picker');
+  expect(trashWrites(output)).toEqual([]);
 });
 
 test('partial-risk attachment upload failures require a fresh listing before retry', () => {

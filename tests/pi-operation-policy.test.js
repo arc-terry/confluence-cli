@@ -256,6 +256,16 @@ test.each([
   expect(listToolNames()).not.toContain(toolName);
 });
 
+test('keeps the batch trash subprocess operations off the public tool surface', () => {
+  expect(buildArgs('confluence_trash_page_execute', { pageId: '123', expected: 'a'.repeat(64) }))
+    .toEqual(['--json', 'trash-page-execute', '--expected', 'a'.repeat(64), '--', '123']);
+  expect(getOperation('confluence_trash_page_execute')).toMatchObject({ mutation: true, expectJson: true });
+  expect(listToolNames({ includeWrites: true })).not.toContain('confluence_trash_page_execute');
+  expect(listToolNames({ includeWrites: true })).not.toContain('confluence_trash_page_inspect');
+  expect(listToolNames({ includeWrites: true })).not.toContain('confluence_trash_page_status');
+  expect(getOperation('confluence_trash_page_status')).toMatchObject({ mutation: false, expectJson: true });
+});
+
 test('uses the exact copy-tree timeout', () => {
   expect(getOperation('confluence_copy_tree').timeoutMs).toBe(300_000);
   expect(getOperation('confluence_copy_tree_preview').timeoutMs).toBe(30_000);

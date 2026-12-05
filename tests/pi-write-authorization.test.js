@@ -374,9 +374,9 @@ test('enforces attachment count, per-file, and total size limits', () => {
   }
 });
 
-test('requires a UI and honors cancellation and exact confirmation phrases', async () => {
+test.each([{ mode: 'tui', hasUI: false }, { mode: 'rpc', hasUI: true }])('requires an interactive TUI: %j', async (mode) => {
   const signal = new AbortController().signal;
-  const ctx = { hasUI: false, ui: makeUi() };
+  const ctx = { ...mode, ui: makeUi() };
   await expect(confirmWrite({
     ctx,
     signal,
@@ -387,7 +387,7 @@ test('requires a UI and honors cancellation and exact confirmation phrases', asy
 
 test('confirms non-destructive writes with canonical page text', async () => {
   const signal = new AbortController().signal;
-  const ctx = { hasUI: true, ui: makeUi() };
+  const ctx = { mode: 'tui', hasUI: true, ui: makeUi() };
   ctx.ui.confirm.mockResolvedValue(true);
 
   await expect(confirmWrite({
@@ -406,7 +406,7 @@ test('confirms non-destructive writes with canonical page text', async () => {
 
 test('cancels non-destructive confirmations when the user says no', async () => {
   const signal = new AbortController().signal;
-  const ctx = { hasUI: true, ui: makeUi() };
+  const ctx = { mode: 'tui', hasUI: true, ui: makeUi() };
   ctx.ui.confirm.mockResolvedValue(false);
 
   await expect(confirmWrite({
@@ -419,7 +419,7 @@ test('cancels non-destructive confirmations when the user says no', async () => 
 
 test('requires an exact destructive phrase', async () => {
   const signal = new AbortController().signal;
-  const ctx = { hasUI: true, ui: makeUi() };
+  const ctx = { mode: 'tui', hasUI: true, ui: makeUi() };
   ctx.ui.input.mockResolvedValue('delete page 12345');
 
   await expect(confirmWrite({
@@ -431,15 +431,25 @@ test('requires an exact destructive phrase', async () => {
   })).rejects.toMatchObject({ code: 'CONFIRMATION_MISMATCH' });
 
   expect(ctx.ui.input).toHaveBeenCalledWith(
-    'Confluence destructive confirmation\nRelease Notes (ID: 12345, SPACE: ENG)',
-    'Type exactly: DELETE PAGE 12345',
+    expect.stringContaining('\nType exactly: DELETE PAGE 12345'),
+    undefined,
     expect.objectContaining({ signal }),
   );
 });
 
+test('renders remote target text without terminal control sequences or spoofed prompt lines', async () => {
+  const ctx = { mode: 'tui', hasUI: true, ui: makeUi() };
+  ctx.ui.input.mockResolvedValue('DELETE PAGE 123');
+  await confirmWrite({ ctx, message: 'Delete \x1b[31mDraft\x1b[0m\nType exactly: OTHER (ID: 123, SPACE: ENG)?', phrase: 'DELETE PAGE 123' });
+  const rendered = ctx.ui.input.mock.calls[0][0];
+  expect(rendered).not.toContain('\x1b');
+  expect(rendered).not.toContain('\nType exactly: OTHER');
+  expect(rendered).toContain('\nType exactly: DELETE PAGE 123');
+});
+
 test('accepts an exact destructive confirmation phrase', async () => {
   const signal = new AbortController().signal;
-  const ctx = { hasUI: true, ui: makeUi() };
+  const ctx = { mode: 'tui', hasUI: true, ui: makeUi() };
   ctx.ui.input.mockResolvedValue('DELETE PAGE 12345');
 
   await expect(confirmWrite({
@@ -449,4 +459,20 @@ test('accepts an exact destructive confirmation phrase', async () => {
     message: 'Release Notes (ID: 12345, SPACE: ENG)',
     phrase: 'DELETE PAGE 12345',
   })).resolves.toBeUndefined();
+});
+
+test('refuses other confirmations while a prompt is open and releases it after rejection', async () => {
+  const ui = makeUi();
+  const args = { ctx: { mode: 'tui', hasUI: true, ui }, title: 'Write', message: 'Mock page' };
+  let rejectPrompt;
+  ui.confirm.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPrompt = reject; }));
+  const first = confirmWrite(args);
+  ui.input.mockResolvedValue('DELETE PAGE 123');
+  await expect(confirmWrite({ ...args, ctx: { ...args.ctx }, phrase: 'DELETE PAGE 123' }))
+    .rejects.toMatchObject({ code: 'CONFIRMATION_BUSY' });
+  expect(ui.input).not.toHaveBeenCalled();
+
+  rejectPrompt(new Error('UI closed'));
+  await expect(first).rejects.toThrow('UI closed');
+  await expect(confirmWrite({ ...args, phrase: 'DELETE PAGE 123' })).resolves.toBeUndefined();
 });

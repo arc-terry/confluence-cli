@@ -12,11 +12,13 @@ test('declares the bundled Confluence skill and Pi extension', () => {
   });
 });
 
-test('publishes the Pi extension and declares only its runtime peer', () => {
+test('publishes the Pi extension and declares its host-provided runtime peers', () => {
   expect(packageJson.files).toContain('.pi/');
   expect(packageJson.peerDependencies['@earendil-works/pi-coding-agent']).toBeUndefined();
   expect(packageJson.peerDependencies.typebox).toBe('*');
   expect(packageJson.peerDependenciesMeta.typebox).toEqual({ optional: true });
+  expect(packageJson.peerDependencies['@earendil-works/pi-tui']).toBe('*');
+  expect(packageJson.peerDependenciesMeta['@earendil-works/pi-tui']).toEqual({ optional: true });
   expect(fs.existsSync(path.join(__dirname, '../.pi/extensions/confluence-cli.ts'))).toBe(true);
 });
 
@@ -37,7 +39,11 @@ test('includes Pi resources in the npm package tarball', () => {
   const names = packed[0].files.map((file) => file.path);
   expect(names).toEqual(expect.arrayContaining([
     '.pi/extensions/confluence-cli.ts',
+    '.pi/extensions/lib/trash-picker.ts',
     'plugins/confluence/skills/confluence/SKILL.md',
+    'bin/commands/trash-pages.js',
+    'lib/pi/batch-trash.js',
+    'lib/pi/trash-target.js',
     'bin/index.js',
     'lib/pi/command-runner.js',
     'lib/pi/operation-policy.js',

@@ -82,6 +82,8 @@ Pi read tools are: `confluence_read`, `confluence_search`, `confluence_info`, `c
 
 When `CONFLUENCE_PI_WRITES=true` and `CONFLUENCE_PI_WRITE_SPACES` is a non-empty comma-separated allowlist without wildcards, Pi also registers these protected mutation tools: `confluence_create`, `confluence_create_child`, `confluence_update`, `confluence_move`, `confluence_delete`, `confluence_copy_tree_preview`, `confluence_copy_tree`, `confluence_comment_create`, `confluence_comment_delete`, `confluence_property_set`, `confluence_property_delete`, `confluence_attachment_upload`, `confluence_attachment_delete`, `confluence_version_delete`, `confluence_versions_purge_preview`, and `confluence_versions_purge`.
 
+The same gate also registers `confluence_trash_pages_preview` and `confluence_trash_pages` for protected batch trash.
+
 The generic API escape hatch remains unavailable: this package does not register `confluence_api` or any `api`, `argv`, or raw HTTP method tool. Use the typed tools above rather than model-controlled Bash for supported Confluence operations.
 
 Protected writes perform local preflight, enforce the space allowlist, ask for Pi UI confirmation, then re-check environment, payload limits, normalized input, and file snapshots before running the CLI. Confirmation prompts identify existing page targets by canonical title, ID, and space, for example `Update Architecture Overview (ID: 123456789, SPACE: SAFE1)?` or `Move Child Page (ID: 222, SPACE: SAFE1) to Parent Page (ID: 111, SPACE: SAFE1)?`. The agent must not claim confirmation on the user's behalf. Write execution is blocked in print, JSON, headless, and every other noninteractive/no-UI mode; registration may remain visible, but no mutation can start without Pi-owned interactive confirmation.
@@ -97,6 +99,25 @@ Destructive writes require exact phrases in the confirmation UI:
 - Versions purge execution: `PURGE <count> VERSIONS FROM <pageId>`
 
 Bulk operations must be previewed before execution. `confluence_copy_tree_preview` and `confluence_versions_purge_preview` return a one-use approval ID that expires after five minutes (`300000` ms). The execution tools accept only `{ "approvalId": "..." }`; if an approval expires, is stale, or has been used, run a new preview.
+
+#### Batch trash (Confluence Data Center v1)
+
+1. Preview 1–20 unique, explicit page IDs with `confluence_trash_pages_preview({ pageIds })`. All candidates must be current pages in one allowed space. If you intend to trash a parent, include every descendant ID explicitly; Pi does not add them for you. The preview changes nothing.
+2. Pass only `{ previewId }` to `confluence_trash_pages`. In Pi, check the pages you want (none start selected). **Tab** searches by title or ID; **Space** toggles the highlighted row. **Enter** shows the selected pages, children before parents, or explains which unselected child blocks review. Review the title, ID, space, and parent ID, then type the displayed phrase exactly. **Ctrl+B** returns to the checklist; **Esc** cancels.
+3. Pi rechecks the plan, verifies each page is a leaf just before issuing one trash request, then verifies it before touching the next page. The 30-second CLI limit for dispatch includes the final checks and trash request. Verification is separate: at most 10 read-only status checks in 30 seconds. Only a matching page explicitly marked `trashed` advances the batch; a DELETE response or a 404 alone does not. Progress shows the current page, elapsed time, and confirmed-trash count and IDs. If a page remains current or unverified, Pi stops and reports every selected ID. Check unverified pages under **Space tools → Content Tools → Trash** or ask a space admin before making a new preview. Pi never retries a DELETE automatically.
+
+Previews expire after five minutes and can be used once. Only one Confluence confirmation can be open per Pi session. Confirmation requires the interactive Pi terminal; RPC, print and JSON modes cannot approve. The tool requires Data Center v1 trash semantics; it cannot purge or fall back to generic deletion. Leaf checks reflect only children visible to the authenticated account and are not atomic with the server write.
+
+If a verified Confluence Data Center 7.13.8 deployment does not allow `/server-information`, an operator can add this field to the matching saved CLI auth profile in `config.json`:
+
+```json
+"batchTrashDataCenter": {
+  "apiBaseUrl": "https://wiki.example.test/rest/api",
+  "version": "7.13.8"
+}
+```
+
+Only use this pin after independently verifying the deployment and its documented trash behavior. The URL must exactly match the effective HTTPS API base, including any context path. A valid pin skips `/server-information`; an invalid pin fails closed without falling back. Profiles without a pin use the existing build-information check. After updating this local checkout, start a fresh Pi process so it loads the updated helper.
 
 Pi payload limit variables and defaults are:
 

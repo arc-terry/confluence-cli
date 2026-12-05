@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import type { TrashRow } from './lib/trash-picker';
 
 const { resolve } = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -19,7 +20,7 @@ const { runCommand, redactText } = require('../../lib/pi/command-runner.js') as 
 };
 const { buildArgs, getOperation, listToolNames } = require('../../lib/pi/operation-policy.js') as {
   buildArgs: (name: string, input: Record<string, unknown>) => string[];
-  getOperation: (name: string) => { timeoutMs: number; maxOutputBytes: number; expectJson: boolean };
+  getOperation: (name: string) => { timeoutMs: number; maxOutputBytes: number; expectJson: boolean; mutation: boolean };
   listToolNames: (options?: { includeWrites?: boolean }) => string[];
 };
 const { runPreflight, stableFingerprint } = require('../../lib/pi/preflight.js') as {
@@ -52,6 +53,22 @@ const { DEFAULT_TTL_MS, createPreflightStore } = require('../../lib/pi/preflight
     size: () => number;
   };
 };
+type TrashTarget = TrashRow & { version: number; instance: string; apiBase: string; expected: string; childIds: string[] };
+type TrashPlan = { rows: TrashTarget[]; fingerprint: string; phrase: string };
+type TrashRun = (operation: string, input: Record<string, unknown>, options?: { timeoutMs: number }) => Promise<{ json?: unknown; truncated: boolean }>;
+type TrashResultRow = { id: string; status: string; elapsedMs?: number; reason?: string; httpStatus?: number; dispatchReason?: string; verificationHttpStatus?: number };
+const { MAX_TRASH_PAGES, PAGE_ID_PATTERN, validateTrashIds, inspectTrashBatch, describeTrashPlan, executeTrashBatch, formatTrashRow } = require('../../lib/pi/batch-trash.js') as {
+  MAX_TRASH_PAGES: number;
+  PAGE_ID_PATTERN: string;
+  validateTrashIds: (input: Record<string, unknown>) => string[];
+  inspectTrashBatch: (ids: string[], run: TrashRun, spaces: Set<string>) => Promise<TrashTarget[]>;
+  describeTrashPlan: (candidates: TrashTarget[], ids: string[]) => TrashPlan;
+  executeTrashBatch: (options: {
+    plan: TrashPlan; run: TrashRun; env: NodeJS.ProcessEnv; signal?: AbortSignal;
+    now: () => number; expiresAt: number; pageTimeoutMs: number; progress?: (message: string) => void;
+  }) => Promise<{ results: TrashResultRow[]; code?: string; message?: string }>;
+  formatTrashRow: (row: TrashResultRow) => string;
+};
 const {
   readWriteConfig,
   assertWriteEnabled,
@@ -61,6 +78,7 @@ const {
   resolveProjectNewOutputFile,
   validateAndNormalizePayload,
   verifyFileSnapshots,
+  withConfirmation,
   confirmWrite,
 } = require('../../lib/pi/write-authorization.js') as {
   readWriteConfig: (env: NodeJS.ProcessEnv) => { enabled: boolean; spaces: Set<string>; limits: Record<string, number>; limitsValid: boolean };
@@ -74,6 +92,7 @@ const {
     fileSnapshots: ReadonlyArray<Record<string, unknown>>;
   };
   verifyFileSnapshots: (snapshots: ReadonlyArray<Record<string, unknown>>) => void;
+  withConfirmation: <T>(ctx: ExtensionContext, action: () => Promise<T>) => Promise<T>;
   confirmWrite: (options: {
     ctx: ExtensionContext;
     signal?: AbortSignal;
@@ -191,6 +210,10 @@ export const WRITE_TOOL_SCHEMAS = Object.freeze({
     throttle: Type.Optional(Type.Number({ minimum: 0 })),
   }),
   confluence_versions_purge: approvalOnlySchema,
+  confluence_trash_pages_preview: Type.Object({
+    pageIds: Type.Array(Type.String({ pattern: PAGE_ID_PATTERN }), { minItems: 1, maxItems: MAX_TRASH_PAGES, uniqueItems: true }),
+  }, { additionalProperties: false }),
+  confluence_trash_pages: Type.Object({ previewId: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
 });
 
 const READ_TOOL_SCHEMAS: Record<string, ReturnType<typeof Type.Object>> = {
@@ -402,6 +425,7 @@ function isNoMutationCancellation(error: unknown) {
   const code = typeof error === 'object' && error !== null && 'code' in error ? (error as { code?: unknown }).code : undefined;
   return code === 'CANCELLED'
     || code === 'CONFIRMATION_MISMATCH'
+    || code === 'CONFIRMATION_BUSY'
     || code === 'NO_UI'
     || code === 'ABORTED'
     || code === 'ABORT_ERR'
@@ -726,6 +750,91 @@ function registerBulkWriteTools(
   }
 }
 
+function registerBatchTrashTools(
+  pi: ExtensionAPI, dependencies: ConfluenceExtensionDependencies,
+  store: ReturnType<typeof createPreflightStore>,
+) {
+  const operation = 'confluence_trash_pages';
+  const makeRun = (ctx: ExtensionContext, signal?: AbortSignal): TrashRun => (name, input, options) => {
+    const policy = getOperation(name);
+    return dependencies.runCommand({
+      packageRoot, projectRoot: ctx.cwd, args: buildArgs(name, input), env: dependencies.env, signal,
+      timeoutMs: Math.min(policy.timeoutMs, options?.timeoutMs ?? policy.timeoutMs),
+      maxOutputBytes: policy.maxOutputBytes, expectJson: policy.expectJson, mutation: policy.mutation,
+    });
+  };
+  pi.registerTool({
+    name: 'confluence_trash_pages_preview',
+    label: 'Preview candidate pages for trash',
+    description: 'Read-only preview of explicit Confluence Data Center page IDs from one allowed space. Include every intended descendant explicitly to select its parent in the picker.',
+    parameters: WRITE_TOOL_SCHEMAS.confluence_trash_pages_preview,
+    async execute(_id, input, signal, _update, ctx) {
+      const { spaces } = assertWriteEnabled(dependencies.env);
+      throwIfAborted(signal);
+      const ids = validateTrashIds(input);
+      const rows = await inspectTrashBatch(ids, makeRun(ctx, signal), spaces);
+      throwIfAborted(signal);
+      const previewId = store.issue({ operation, rows, expiresAt: dependencies.now() + DEFAULT_TTL_MS });
+      const candidates = rows.map(({ id, title, spaceKey, parentId, childIds }) => ({ id, title, spaceKey, parentId, childIds }));
+      return {
+        content: [{ type: 'text', text: `${untrustedPrefix}\n${JSON.stringify(candidates)}\nPreview ID: ${previewId} (expires in five minutes). No changes made.` }],
+        details: { previewId, candidates, expiresInMs: DEFAULT_TTL_MS },
+      };
+    },
+  });
+  pi.registerTool({
+    name: operation,
+    label: 'Select and trash Confluence pages',
+    description: 'Open the human checklist for a single-use preview ID. A parent requires all its descendants to be selected. Request trash once per page, children first, and verify it before touching the next page.',
+    parameters: WRITE_TOOL_SCHEMAS.confluence_trash_pages,
+    async execute(_id, input, signal, onUpdate, ctx) {
+      if (Object.keys(input).length !== 1 || typeof input.previewId !== 'string' || !input.previewId.trim()) {
+        throw makeExtensionError('INVALID_APPROVAL_INPUT', 'Batch trash accepts only a preview ID.');
+      }
+      try {
+        const { spaces } = assertWriteEnabled(dependencies.env);
+        const review = await withConfirmation(ctx, async () => {
+          throwIfAborted(signal);
+          const saved = store.consume(input.previewId.trim());
+          if (saved.operation !== operation) throw makeExtensionError('APPROVAL_OPERATION_MISMATCH', 'Preview is for a different operation.');
+          const candidates = saved.rows as TrashTarget[];
+          assertAllowedSpaces(candidates as unknown as ReadonlyArray<Record<string, unknown>>, spaces);
+          const { showTrashPicker } = await import('./lib/trash-picker.ts');
+          const describePlan = (ids: string[]) => describeTrashPlan(candidates, ids);
+          const choice = await showTrashPicker(ctx, candidates, { signal, describePlan });
+          if (!choice) throw makeExtensionError('CANCELLED', 'Batch trash selection was cancelled.');
+          const plan = describePlan(choice.selectedIds);
+          if (choice.typedPhrase !== plan.phrase) throw makeExtensionError('CONFIRMATION_MISMATCH', 'Confirmation phrase did not match exactly.');
+          return { plan, expiresAt: saved.expiresAt as number };
+        });
+        const outcome = await executeTrashBatch({
+          ...review, run: makeRun(ctx, signal), env: dependencies.env, signal, now: dependencies.now,
+          pageTimeoutMs: getOperation('confluence_trash_page_execute').timeoutMs,
+          progress: onUpdate ? (text) => onUpdate({ content: [{ type: 'text', text }], details: {} }) : undefined,
+        });
+        const stillCurrent = outcome.results.some(row => row.status === 'still current');
+        const statuses = ['trashed', 'failed', 'unknown', ...(stillCurrent ? ['still current'] : []), 'not attempted'];
+        const counts = statuses.map(status => `${outcome.results.filter(row => row.status === status).length} ${status}`).join(' · ');
+        const stoppedAt = outcome.results.find(row => ['unknown', 'failed', 'still current'].includes(row.status));
+        const text = [
+          `${outcome.code ? 'Stopped · ' : ''}${counts}`,
+          stoppedAt && formatTrashRow(stoppedAt),
+          outcome.message,
+          ...outcome.results.filter(row => row !== stoppedAt).map(formatTrashRow),
+        ].filter(Boolean).join('\n');
+        return {
+          content: [{ type: 'text', text }],
+          details: outcome,
+          isError: Boolean(outcome.code && outcome.code !== 'CANCELLED'),
+        };
+      } catch (error) {
+        if (isNoMutationCancellation(error)) return noMutationResult(error);
+        throw error;
+      }
+    },
+  });
+}
+
 export function createConfluenceExtension(
   overrides: Partial<ConfluenceExtensionDependencies> = {},
 ) {
@@ -740,6 +849,7 @@ export function createConfluenceExtension(
     if (readWriteConfig(dependencies.env).enabled) {
       registerOrdinaryWriteTools(pi, dependencies);
       registerBulkWriteTools(pi, dependencies, preflightStore);
+      registerBatchTrashTools(pi, dependencies, preflightStore);
     }
   };
 }

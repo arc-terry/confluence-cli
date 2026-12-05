@@ -99,6 +99,21 @@ const bunAvailable = spawnSync('bun', ['--version'], { timeout: 5000 }).status =
   }
 }, 30000);
 
+test('keeps exact string values needed for target matching, including numeric IDs and titles', async () => {
+  const data = { id: '9007199254740993', title: '1.0', escapedTitle: '"\\u0061"', spacedTitle: ' { "name" : "Draft" } ' };
+  const packageRoot = fakePackage(`process.stdout.write(${JSON.stringify(JSON.stringify(data))});`);
+  try {
+    const result = await runCommand({ packageRoot, projectRoot: packageRoot, env: {}, expectJson: true });
+    expect(result.json).toEqual(data);
+  } finally {
+    cleanup(packageRoot);
+  }
+});
+
+test('preserves the configured Confluence page API so v2-only sessions cannot fall back to v1 trash', () => {
+  expect(buildCliEnvironment({ CONFLUENCE_PAGE_API: 'v2' })).toEqual({ CONFLUENCE_PAGE_API: 'v2' });
+});
+
 test('rejects malformed JSON with INVALID_JSON', async () => {
   const packageRoot = fakePackage('process.stdout.write(\'{not json\');');
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-project-'));
@@ -155,7 +170,7 @@ test('marks a truncated mutation result as unknown', async () => {
       maxOutputBytes: 64,
       expectJson: true,
       mutation: true,
-    })).rejects.toMatchObject({ code: 'UNKNOWN_RESULT', unknownResult: true });
+    })).rejects.toMatchObject({ code: 'UNKNOWN_RESULT', unknownResult: true, reason: 'CLI_OUTPUT_TRUNCATED' });
   } finally {
     cleanup(packageRoot);
     cleanup(projectRoot);
@@ -207,7 +222,7 @@ test('marks an in-flight aborted mutation as unknown', async () => {
       mutation: true,
     });
     setTimeout(() => controller.abort(), 25);
-    await expect(pending).rejects.toMatchObject({ code: 'UNKNOWN_RESULT', unknownResult: true });
+    await expect(pending).rejects.toMatchObject({ code: 'UNKNOWN_RESULT', unknownResult: true, reason: 'CLI_ABORTED' });
   } finally {
     cleanup(packageRoot);
     cleanup(projectRoot);
@@ -228,7 +243,7 @@ test('marks a timed out mutation as unknown', async () => {
       maxOutputBytes: 4096,
       expectJson: true,
       mutation: true,
-    })).rejects.toMatchObject({ code: 'UNKNOWN_RESULT', unknownResult: true });
+    })).rejects.toMatchObject({ code: 'UNKNOWN_RESULT', unknownResult: true, reason: 'CLI_DEADLINE' });
   } finally {
     cleanup(packageRoot);
     cleanup(projectRoot);

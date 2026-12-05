@@ -619,6 +619,31 @@ describe('config directory resolution', () => {
     expect(CONFIG_DIR).toBe(XDG_PATH);
   });
 
+  test('only the selected saved profile supplies its batch trash pin', () => {
+    const pin = { version: '7.13.8', apiBaseUrl: 'https://wiki.example.test/rest/api' };
+    jest.doMock('fs', () => ({
+      existsSync: jest.fn(() => true),
+      readFileSync: jest.fn(() => JSON.stringify({ activeProfile: 'pinned', profiles: {
+        pinned: { domain: 'wiki.example.test', authType: 'none', batchTrashDataCenter: pin },
+        other: { domain: 'wiki.example.test', authType: 'none' },
+      } })),
+    }));
+    const { getConfig } = getFreshConfig();
+    expect(getConfig('pinned', { throwOnError: true }).batchTrashDataCenter).toEqual(pin);
+    expect(getConfig('other', { throwOnError: true }).batchTrashDataCenter).toBeUndefined();
+  });
+
+  test.each([[null], [{ version: '7.13.8', apiBaseUrl: 'https://wiki.example.test/rest/api' }]])(
+    'preserves a present batch trash pin when reading legacy flat config: %j', (pin) => {
+      jest.doMock('fs', () => ({
+        existsSync: jest.fn(() => true),
+        readFileSync: jest.fn(() => JSON.stringify({ domain: 'wiki.example.test', authType: 'none', batchTrashDataCenter: pin })),
+      }));
+      const { getConfig } = getFreshConfig();
+      expect(getConfig('default', { throwOnError: true }).batchTrashDataCenter).toEqual(pin);
+    },
+  );
+
   test('CONFLUENCE_CONFIG_DIR overrides all other paths', () => {
     process.env.CONFLUENCE_CONFIG_DIR = CUSTOM_PATH;
 

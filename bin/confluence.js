@@ -11,6 +11,7 @@ const Analytics = require('../lib/analytics');
 const pkg = require('../package.json');
 const registerProfileCommands = require('./commands/profile');
 const registerVersionCommands = require('./commands/versions');
+const registerTrashCommands = require('./commands/trash-pages');
 const registerAttachmentCommands = require('./commands/attachments');
 const registerPropertyCommands = require('./commands/properties');
 const registerCommentCommands = require('./commands/comment');
@@ -268,6 +269,7 @@ const JSON_COMMANDS = new Set([
   'comment', 'comment-resolve', 'comment-delete', 'property-delete',
   'attachment-upload', 'attachment-delete',
   'version-delete', 'versions-purge',
+  'trash-page-inspect', 'trash-page-execute', 'trash-page-status',
 ]);
 
 program.hook('preAction', (thisCommand, actionCommand) => {
@@ -739,6 +741,7 @@ program
   }, { writable: true }));
 
 registerVersionCommands(program, { withClient });
+registerTrashCommands(program, { withClient });
 
 // Edit command - opens page content for editing
 program

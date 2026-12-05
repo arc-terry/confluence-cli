@@ -66,7 +66,8 @@ function inventory(extensionModule, extensionEnv) {
     });
 
     assert.equal(readOnly.length, 13);
-    assert.equal(protectedWrites.length, 29);
+    assert.equal(protectedWrites.length, 31);
+    assert.ok(protectedWrites.includes('confluence_trash_pages'));
     assert.ok(!protectedWrites.includes('confluence_api'));
     process.stdout.write(`${JSON.stringify({ installed: true, readTools: readOnly.length, protectedTools: protectedWrites.length, apiEscape: false })}\n`);
   } finally {
