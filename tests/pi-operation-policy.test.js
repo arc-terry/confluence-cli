@@ -2,6 +2,7 @@ const {
   RISK,
   OPERATIONS,
   getOperation,
+  getPiAction,
   listToolNames,
   buildArgs,
 } = require('../lib/pi/operation-policy');
@@ -232,6 +233,21 @@ test('lists the exact allowed tool surface', () => {
     READ: 'read', WRITE: 'write', DESTRUCTIVE: 'destructive',
     BULK_PREVIEW: 'bulk-preview', BULK_WRITE: 'bulk-write',
   });
+});
+
+test.each([
+  ['confluence_create', 'page', 'page.create'], ['confluence_create', 'folder', 'folder.create'],
+  ['confluence_create_child', 'page', 'page.create'], ['confluence_create_child', 'folder', 'folder.create'],
+  ['confluence_update', undefined, 'page.update'], ['confluence_move', undefined, 'page.move'],
+  ['confluence_delete', undefined, 'page.delete'], ['confluence_comment_create', undefined, 'comment.create'],
+  ['confluence_comment_delete', undefined, 'comment.delete'], ['confluence_property_set', undefined, 'property.set'],
+  ['confluence_property_delete', undefined, 'property.delete'], ['confluence_attachment_upload', undefined, 'attachment.upload'],
+  ['confluence_attachment_delete', undefined, 'attachment.delete'], ['confluence_version_delete', undefined, 'version.delete'],
+  ['confluence_update', 'folder', undefined], ['confluence_create', undefined, undefined],
+  ['confluence_create_child', 'Page', undefined], ['confluence_read', undefined, undefined],
+  ['confluence_copy_tree', undefined, undefined], ['constructor', undefined, undefined],
+])('permission action comes from the trusted %s route and normalized kind %s', (route, type, action) => {
+  expect(getPiAction(route, { type, action: 'bulk.trash' })).toBe(action);
 });
 
 test('builds the hidden direct space lookup operation without registering a Pi tool', () => {

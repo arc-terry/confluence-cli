@@ -11,6 +11,8 @@ const {
   uniquePathFor,
   exportRecursive,
   sanitizeTitle,
+  strictOutputPath,
+  safeDownloadName,
   filterAttachments,
 } = require('../bin/commands/export.js');
 const { sanitizeFilename } = require('../lib/file-utils');
@@ -24,6 +26,10 @@ function createMockFs(files = {}) {
     _store: store,
     existsSync(p) {
       return Object.prototype.hasOwnProperty.call(store, p);
+    },
+    lstatSync(p) {
+      return this.existsSync(p) ? { isSymbolicLink: () => false, isDirectory: () => store[p] === true,
+        isFile: () => store[p] !== true, nlink: 1 } : undefined;
     },
     mkdirSync() {},
     writeFileSync(p, data) {
@@ -182,6 +188,66 @@ describe('sanitizeFilename', () => {
 // ---------------------------------------------------------------------------
 // sanitizeTitle
 // ---------------------------------------------------------------------------
+describe('final writer components', () => {
+  test('normalizes standalone dot components after removing surrounding ASCII whitespace', () => {
+    expect(sanitizeTitle('  ..  ')).toBe('page');
+    expect(sanitizeTitle('  .notes  ')).toBe('notes');
+    expect(safeDownloadName('  ..  ')).toBe('unnamed');
+    expect(safeDownloadName('  diagram.png  ')).toBe('diagram.png');
+  });
+
+  test('the attachment writer saves the sanitized normal filename below its selected destination', async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'attachment-writer-'));
+    const destination = path.join(base, 'downloads');
+    const command = new Command();
+    const attachment = { id: 'fixture', title: '  .diagram.txt  ' };
+    const registerAttachments = require('../bin/commands/attachments');
+    const emitJson = jest.fn();
+    registerAttachments(command, { withClient: (_label, execute) => (...args) => execute({
+      client: {
+        getAllAttachments: async () => [attachment], downloadAttachment: async () => {
+          const stream = new PassThrough();
+          stream.end('inert attachment');
+          return stream;
+        },
+      }, analytics: { track() {} }, wantsJson: () => true, emitJson,
+    }, ...args) });
+    try {
+      await command.parseAsync(['attachments', '123', '--download', '--dest', destination], { from: 'user' });
+      expect(fs.readdirSync(destination)).toEqual(['diagram.txt']);
+      expect(fs.readFileSync(path.join(destination, 'diagram.txt'), 'utf8')).toBe('inert attachment');
+      expect(emitJson).toHaveBeenCalled();
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('ambiguous Windows filename forms are validated before even looking at an output entry', () => {
+    const inert = { lstatSync: jest.fn(() => undefined) };
+    const root = 'C:\\synthetic';
+    for (const component of ['.. ', 'report.txt ', 'report.txt.', 'report.txt:note', 'NUL.txt']) {
+      expect(() => strictOutputPath(inert, path.win32, root, component)).toThrow(/output path/i);
+    }
+    expect(inert.lstatSync).not.toHaveBeenCalled();
+    expect(strictOutputPath(inert, path.win32, root, 'report.txt')).toBe('C:\\synthetic\\report.txt');
+  });
+
+  test('the writer path helper requires a strict descendant and refuses existing filesystem aliases', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'writer-path-'));
+    try {
+      fs.writeFileSync(path.join(base, 'fixture'), 'synthetic');
+      fs.symlinkSync('fixture', path.join(base, 'alias'));
+      fs.linkSync(path.join(base, 'fixture'), path.join(base, 'hardlink'));
+      expect(strictOutputPath(fs, path, base, 'valid', 'page.md')).toBe(path.join(base, 'valid', 'page.md'));
+      for (const component of ['.', '..', 'alias', 'hardlink']) {
+        expect(() => strictOutputPath(fs, path, base, component)).toThrow(/output path/i);
+      }
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('sanitizeTitle', () => {
   test('returns "page" fallback for invalid input', () => {
     expect(sanitizeTitle(null)).toBe('page');

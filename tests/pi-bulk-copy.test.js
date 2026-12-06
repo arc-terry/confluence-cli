@@ -31,8 +31,8 @@ function fixture({ family = 'v1', mode = family, cloud = family === 'v2', option
   let clientRef;
   const connection = openConnection({ role, clock, signal, window: role === 'apply' ? startWindow(clock ?? { wallMs: () => 100, monoMs: () => 0 }, { issuedAt: 99, expiresAt: Math.max(200, startCutoffWallMs), startCutoffWallMs }) : undefined, scopeKey: 'f'.repeat(64), policy: chosenPolicy,
     env: { CONFLUENCE_PI_WRITES: 'true', CONFLUENCE_PI_WRITE_SPACES: 'ENG', ...(cap ? { CONFLUENCE_PI_MAX_BODY_BYTES: String(cap) } : {}) },
-    loadConfig: (_, { onResolvedProfile }) => { onResolvedProfile({ source: 'profile', profileName: 'fixture' });
-      return { domain: cloud ? 'tenant.atlassian.net' : 'wiki.test', authType: 'bearer', token: 'fixture-secret', pageApi: mode, apiPath }; },
+    loadConnection: () => ({ profileName: 'fixture', readOnly: false,
+      config: { domain: cloud ? 'tenant.atlassian.net' : 'wiki.test', authType: 'bearer', token: 'fixture-secret', pageApi: mode, apiPath } }),
     createClient: config => {
       const client = new ConfluenceClient(config); clientRef = client;
       if (tls) client.client.defaults.httpsAgent = new Agent({ ca: Buffer.from('inert-ca'), cert: Buffer.from('inert-cert'), key: Buffer.from('inert-key') });
@@ -76,6 +76,24 @@ function fixture({ family = 'v1', mode = family, cloud = family === 'v2', option
 }
 async function planned(f) { return copy.plan(f.normalized, await f.connection); }
 async function checked(f, draft) { return copy.recheck({ normalized: f.normalized, draft }, { rows: draft.rows }, await f.connection); }
+
+test.each(['v1', 'v2'])('denied %s copy reads neither storage nor hierarchy for either endpoint', async family => {
+  const f = fixture({ family, editResponse: (response, { path }) => {
+    if (path.endsWith('/900') && family === 'v2') response.data.spaceId = '8';
+    if (path.endsWith('/900') && family === 'v1') response.data.space.key = 'ALT';
+  } });
+  await expect(planned(f)).rejects.toThrow();
+  expect(f.requests.filter(r => r.params?.['body-format'] || /(?:body\.storage|ancestors)/.test(r.params?.expand ?? '')
+    || /\/(?:children|child\/page|ancestors)$/.test(r.url))).toEqual([]);
+});
+
+test('a v2 endpoint with contradictory nested space evidence never admits a body or hierarchy read', async () => {
+  const f = fixture({ family: 'v2', editResponse: (response, { path }) => {
+    if (path.endsWith('/900')) response.data.space = { id: '8', key: 'ALT' };
+  } });
+  await expect(planned(f)).rejects.toThrow();
+  expect(f.requests.filter(r => r.params?.['body-format'] || /\/(?:children|ancestors)$/.test(r.url))).toEqual([]);
+});
 
 test.each(['v1', 'v2'])('apply role refuses %s root probes before any transport', async family => {
   const f = fixture({ family, role: 'apply' });
@@ -317,12 +335,10 @@ test.each(['v1', 'v2'])('contradictory %s child-list parent evidence is refused'
   await expect(planned(f)).rejects.toThrow('UNSUPPORTED_COPY_SCOPE');
 });
 
-test('Cloud auto selects v2 only on root v1 410 and pins recheck', async () => {
-  const f = fixture({ family: 'v2', mode: 'auto', cloud: true }); const draft = await planned(f);
-  expect(f.requests[0].url).toBe('/content/410');
-  expect(draft.scope.family).toBe('v2'); f.requests.length = 0;
-  await checked(f, draft);
-  expect(f.requests.every(r => !r.url.includes('/content/'))).toBe(true);
+test('no copy read falls back to another family even on root v1 410', async () => {
+  const f = fixture({ family: 'v2', mode: 'auto', cloud: true });
+  await expect(planned(f)).rejects.toThrow('COPY_READ_FAILED');
+  expect(f.requests.map(request => request.url)).toEqual(['/content/410']);
 });
 
 test.each(['non-cloud v2', 'explicit v1 410', 'v2 wrong parent', 'v2 wrong space', 'v2 folder ancestor', 'v2 incomplete ancestors', 'v2 capped ancestors', 'v2 missing parent'])('fails closed on %s family/evidence gap', async issue => {
@@ -467,7 +483,11 @@ test.each(['v1', 'v2'].flatMap(family => ['matching', 'wrong id', 'missing', 'wr
   if (proof === 'matching') await h.runItem(0); else await expect(h.runItem(0)).rejects.toThrow();
   expect(posts(h)).toHaveLength(1);
   expect(h.evidence[0]).toMatchObject({ outcome: proof === 'matching' ? 'created' : 'unknown', newId: '950' });
-  expect(h.f.requests.filter(r => r.method === 'get' && r.url.endsWith('/950'))).toHaveLength(1);
+  const readback = h.f.requests.filter(r => r.method === 'get' && /\/950(?:\/|$)/.test(r.url));
+  expect(readback[0].url).toMatch(/\/950$/);
+  if (family === 'v1') expect(readback.map(r => r.params?.expand)).toEqual(['space,version',
+    ...(['matching', 'wrong parent', 'wrong body'].includes(proof) ? ['space,version,ancestors'] : [])]);
+  else expect(readback.map(r => r.url.slice(r.url.indexOf('/950')))).toEqual(proof === 'matching' ? ['/950', '/950', '/950/ancestors'] : ['/950']);
 });
 
 test('created mapping remains unavailable until evidence ACK and ACK loss forbids descendants', async () => {
@@ -529,7 +549,8 @@ function childHarness(family, mode = 'full') {
   const children = []; const root = path.resolve(__dirname, '..');
   const normalized = input({ delayMs: 0 });
   const scopedPolicy = { ...policy, spaces: mode.startsWith('scope-') ? ['ALT', 'ENG'] : ['ENG'] };
-  const options = { projectRoot: root, env: { CONFLUENCE_PI_WRITES: 'true', CONFLUENCE_PI_WRITE_SPACES: scopedPolicy.spaces.join(',') } };
+  const { testPermission } = require('./fixtures/pi-bulk-permission.cjs');
+  const options = { projectRoot: root, env: {}, permission: testPermission('copy', { family, mode }) };
   const supervisor = createBulkSupervisor({ packageRoot: root, spawn(exe, argv, opts) {
     expect(children.every(child => child.closed)).toBe(true);
     const child = spawn(exe, ['--require', require.resolve('./fixtures/pi-bulk-copy-preload.cjs'), ...argv], {
@@ -541,26 +562,29 @@ function childHarness(family, mode = 'full') {
     child.once('close', () => { rec.closed = true; });
     return child;
   } });
-  return { children, async run() {
-    const draft = await supervisor.plan({ ...options, normalized, policy: scopedPolicy });
+  const planDraft = () => supervisor.plan({ ...options, normalized, policy: scopedPolicy });
+  return { children, planDraft, async run() {
+    const draft = await planDraft();
     const plan = sealPlan({ planId: 'copy-child', issuedAt: Date.now(), normalized, policy: scopedPolicy, draft });
     return supervisor.apply({ ...options, plan, approved: deriveApproval(plan), assertPermit() {}, startDeadlineMonoMs: performance.now() + 120000 });
   } };
 }
 const jsonLines = value => value.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
 
-test.each(['v1', 'v2'].flatMap(family => ['full', 'sparse', 'body-drift', 'mid-branch', 'loss', '429', 'missing-id', 'sparse-failure'].map(mode => [family, mode])))('real fixed %s copy workers and authoritative approved mapping: %s', async (family, mode) => {
+test.each(['v1', 'v2'].flatMap(family => ['full', 'sparse', 'wire-chunked', 'body-drift', 'mid-branch', 'loss', '429', 'missing-id', 'sparse-failure',
+  ...(family === 'v2' ? ['nested-v2-ancestor-space-ok'] : [])].map(mode => [family, mode])))('real fixed %s copy workers and authoritative approved mapping: %s', async (family, mode) => {
   const h = childHarness(family, mode); const result = await h.run();
   expect(h.children).toHaveLength(2);
   expect(jsonLines(h.children[0].trace).slice(1).every(([method]) => method === 'get')).toBe(true);
   const writes = jsonLines(h.children[1].trace).filter(([method]) => method === 'post');
-  const complete = ['full', 'sparse'].includes(mode);
+  const complete = ['full', 'sparse', 'wire-chunked', 'nested-v2-ancestor-space-ok'].includes(mode);
   expect(writes).toHaveLength(complete ? 4 : mode === 'body-drift' ? 0 : mode === 'mid-branch' ? 2 : 1);
   expect(result.complete).toBe(complete);
   const statuses = complete ? ['CREATED', 'CREATED', 'CREATED', 'CREATED'] : mode === 'body-drift' ? Array(4).fill('NOT ATTEMPTED')
     : mode === 'mid-branch' ? ['CREATED', 'CREATED', 'FAILED', 'NOT ATTEMPTED'] : ['UNKNOWN', 'NOT ATTEMPTED', 'NOT ATTEMPTED', 'NOT ATTEMPTED'];
   expect(result.rows.map(row => row.status)).toEqual(statuses);
   if (complete) {
+    expect(writes.every(([, , , body]) => (family === 'v1' ? body.body.storage : body.body).value === '<p>checked copy bytes é</p>')).toBe(true);
     expect(result.stopCode).toBe('DONE');
     expect(result.rows.map(row => [row.pageId, row.newId, row.intendedParentId, row.verification])).toEqual([
       ['410', '950', '900', 'created'], ['411', '951', '950', 'created'], ['412', '952', '950', 'created'], ['413', '953', '952', 'created'],
@@ -570,6 +594,75 @@ test.each(['v1', 'v2'].flatMap(family => ['full', 'sparse', 'body-drift', 'mid-b
   expect(JSON.stringify([result, h.children.map(c => c.control)])).not.toContain('inert-copy-private-marker');
   expect(h.children.every(c => !c.control.includes('<p>'))).toBe(true);
 }, 10000);
+
+const isHierarchy = ([method, path, params]) => method === 'get'
+  && (/\/(ancestors|children|child\/page)$/.test(path) || params?.expand?.includes('ancestors'));
+const isStorage = ([method, , params]) => method === 'get'
+  && (params?.['body-format'] === 'storage' || params?.expand?.includes('body.storage'));
+const targets = ([, path], id) => new RegExp(`/${id}(?:/|$)`).test(path ?? '');
+
+test.each(['v1', 'v2'].flatMap(family => ['under-source', 'wire-duplicate-scope', 'wire-invalid-body', 'wire-object', 'wire-encoded', 'wire-overlimit'].map(mode => [family, mode])))('%s worker refuses %s before further protected reads', async (family, mode) => {
+  const h = childHarness(family, mode);
+  await expect(h.planDraft()).rejects.toThrow();
+  const trace = jsonLines(h.children[0].trace);
+  if (mode === 'under-source') expect(trace.filter(isStorage)).toEqual([]);
+  else if (mode === 'wire-invalid-body') expect(trace.filter(row => row[0] === 'get' && targets(row, '411'))).toEqual([]);
+  else expect(trace.filter(row => isHierarchy(row) || isStorage(row))).toEqual([]);
+  expect(jsonLines(h.children[0].control).some(frame => frame.kind === 'planned')).toBe(false);
+});
+
+test.each(['v1', 'v2'].flatMap(family => ['scope-final-destination', 'scope-final-created-parent', 'sparse-space-drift', 'wire-ambiguous-create', 'wire-empty-create'].map(mode => [family, mode])))('%s worker %s never follows unproved hierarchy or permits the next row', async (family, mode) => {
+  const h = childHarness(family, mode); const result = await h.run();
+  const trace = jsonLines(h.children[1].trace);
+  const frames = jsonLines(h.children[1].control);
+  const moved = mode === 'scope-final-destination'; const movedParent = mode === 'scope-final-created-parent';
+  expect(trace.filter(row => row[0] === 'post')).toHaveLength(moved ? 0 : 1);
+  expect(frames.filter(frame => frame.kind === 'intent')).toHaveLength(moved ? 0 : 1);
+  expect(result.rows.map(row => row.status)).toEqual(movedParent ? ['CREATED', 'FAILED', ...Array(2).fill('NOT ATTEMPTED')]
+    : [moved ? 'FAILED' : 'UNKNOWN', ...Array(3).fill('NOT ATTEMPTED')]);
+  if (moved) {
+    const firstStorage = trace.findIndex(isStorage);
+    expect(firstStorage).toBeGreaterThan(0);
+    expect(trace.slice(firstStorage).filter(row => targets(row, '900') && isHierarchy(row))).toEqual([]);
+  } else {
+    expect(trace.filter(row => targets(row, '950') && (isHierarchy(row) || isStorage(row)))).toEqual([]);
+    if (mode.startsWith('wire-')) {
+      expect(result.rows[0]).toMatchObject({ httpStatus: 201, verification: 'none' });
+      expect(result.rows[0]).not.toHaveProperty('newId');
+    }
+    if (movedParent) {
+      const afterPost = trace.slice(trace.findIndex(row => row[0] === 'post') + 1);
+      expect(afterPost.some(row => row[0] === 'get' && targets(row, '950'))).toBe(true);
+      expect(afterPost.filter(row => isStorage(row) || isHierarchy(row))).toEqual([]);
+    }
+  }
+});
+
+test.each(['nested-space-child', 'nested-space-ancestor', 'nested-child-ancestor-space', 'serialized-query-marker'])('v2 worker refuses %s before sending a follow-up', async mode => {
+  const h = childHarness('v2', mode);
+  await expect(h.planDraft()).rejects.toThrow();
+  const trace = jsonLines(h.children[0].trace);
+  expect(trace.filter(row => targets(row, '411') || row[2]?.cursor !== undefined)).toEqual([]);
+});
+
+test.each(['v1', 'v2'].flatMap(family => ['duplicate-type', 'duplicate-length', 'conflicting-framing', 'unframed', 'missing'].map(issue => [family, issue])))('%s worker rejects %s raw framing before protected reads', async (family, issue) => {
+  const h = childHarness(family, `wire-raw-${issue}`);
+  await expect(h.planDraft()).rejects.toThrow();
+  const trace = jsonLines(h.children[0].trace);
+  expect(trace.filter(row => targets(row, '900') || isHierarchy(row) || isStorage(row))).toEqual([]);
+  expect(jsonLines(h.children[0].control).some(frame => frame.kind === 'planned')).toBe(false);
+});
+
+test.each([['v1', 'wire-duplicate-post-type'], ['v2', 'wire-duplicate-post-type'], ['v2', 'nested-post-ancestor-space']])('%s worker records only UNKNOWN after %s', async (family, mode) => {
+  const h = childHarness(family, mode); const result = await h.run();
+  const trace = jsonLines(h.children[1].trace);
+  expect(trace.filter(row => row[0] === 'post')).toHaveLength(1);
+  expect(trace.filter(row => row[0] === 'get' && targets(row, '950'))).toEqual([]);
+  expect(jsonLines(h.children[1].control).filter(frame => frame.kind === 'intent')).toHaveLength(1);
+  expect(result.rows.map(row => row.status)).toEqual(['UNKNOWN', ...Array(3).fill('NOT ATTEMPTED')]);
+  expect(result.rows[0]).toMatchObject({ httpStatus: 201, verification: 'none' });
+  if (mode === 'wire-duplicate-post-type') expect(result.rows[0]).not.toHaveProperty('newId');
+});
 
 // Stream-level ACK loss exercises the real default adapter selection without
 // giving the adapter an out-of-band path around the worker's permit exchange.

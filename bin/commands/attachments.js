@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const chalk = require('chalk');
 const inquirer = require('inquirer');
-const { sanitizeFilename } = require('../../lib/file-utils');
+const { uniquePathFor, strictOutputPath, writeStream } = require('./export');
 
 function registerAttachmentCommands(program, { withClient }) {
   program
@@ -66,35 +66,17 @@ function registerAttachmentCommands(program, { withClient }) {
 
       if (options.download) {
         const destDir = path.resolve(options.dest || '.');
-        fs.mkdirSync(destDir, { recursive: true });
-
-        const uniquePathFor = (dir, filename) => {
-          const safeFilename = sanitizeFilename(filename);
-          const parsed = path.parse(safeFilename);
-          let attempt = path.join(dir, safeFilename);
-          let counter = 1;
-          while (fs.existsSync(attempt)) {
-            const suffix = ` (${counter})`;
-            const nextName = `${parsed.name}${suffix}${parsed.ext}`;
-            attempt = path.join(dir, nextName);
-            counter += 1;
-          }
-          return attempt;
-        };
-
-        const writeStream = (stream, targetPath) => new Promise((resolve, reject) => {
-          const writer = fs.createWriteStream(targetPath);
-          stream.pipe(writer);
-          stream.on('error', reject);
-          writer.on('error', reject);
-          writer.on('finish', resolve);
-        });
-
         const downloadResults = [];
         for (const attachment of filtered) {
-          const targetPath = uniquePathFor(destDir, attachment.title);
+          const targetPath = uniquePathFor(fs, path, destDir, attachment.title);
+          fs.mkdirSync(destDir, { recursive: true });
           const dataStream = await client.downloadAttachment(pageId, attachment);
-          await writeStream(dataStream, targetPath);
+          try {
+            await writeStream(fs, dataStream, strictOutputPath(fs, path, destDir, path.basename(targetPath)));
+          } catch (error) {
+            dataStream.destroy();
+            throw error;
+          }
           downloadResults.push({ title: attachment.title, id: attachment.id, savedTo: targetPath });
           if (!jsonMode) {
             console.log(`⬇️  ${chalk.green(attachment.title)} -> ${chalk.gray(targetPath)}`);

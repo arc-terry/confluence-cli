@@ -3,6 +3,8 @@ const deny = () => { throw new Error('Fixture transport denied'); };
 require('node:net').Socket.prototype.connect = deny;
 require('node:tls').connect = deny;
 const axios = require('axios');
+const { Buffer } = require('node:buffer');
+const { inertResponse } = require('./pi-bulk-raw-response.cjs');
 const { writeSync } = require('node:fs');
 const { env } = require('node:process');
 const trace = value => writeSync(4, JSON.stringify(value) + '\n');
@@ -10,16 +12,14 @@ const base = 'https://wiki.fixture.test/rest/api';
 const mode = env.FIXTURE_CASE;
 const role = env.PI_BULK_ROLE;
 const token = 'inert-fixture-private-marker';
+const { observation } = require('./pi-bulk-permission.cjs');
 const configPath = require.resolve('../../lib/config');
-require.cache[configPath] = { id: configPath, loaded: true, exports: {
-  getConfig(_, { onResolvedProfile }) {
-    trace(['config']);
-    onResolvedProfile({ source: 'profile', profileName: mode === 'swap' && role === 'apply' ? 'b' : 'a' });
-    return { domain: mode === 'cloud-host' ? 'tenant.atlassian.net:443' : 'wiki.fixture.test', protocol: 'https', apiPath: '/rest/api',
-      token: mode === 'cookie-value' ? 'inert-separate-bearer' : token, authType: 'bearer',
-      cookie: mode === 'cookie-value' ? `session="${token}"; another=value` : undefined,
-      readOnly: mode === 'readonly', forceCloud: mode === 'cloud', pageApi: mode === 'v2' ? 'v2' : 'v1',
-      ...(['unpin', 'cloud-host'].includes(mode) ? {} : { batchTrashDataCenter: { version: mode === 'badpin' ? '7.13.9' : '7.13.8', apiBaseUrl: base } }) };
+let loaded = false;
+if (mode !== 'saved-file') require.cache[configPath] = { id: configPath, loaded: true, exports: {
+  loadPiPermissionConnection() {
+    if (!loaded) trace(['config']);
+    loaded = true;
+    return observation('trash', { mode, role });
   },
 } };
 const deleted = new Set();
@@ -28,7 +28,8 @@ axios.defaults.adapter = async config => {
   const { method, url, params } = config;
   trace([method, url, params]);
   if (config.baseURL !== base || config.maxRedirects !== 0 || !config.confluenceNoRetry || !config.signal || !(config.timeout > 0 && config.timeout <= 5000)) deny();
-  const reply = (status, data) => ({ status, data, config, headers: { 'content-type': 'application/json' } });
+  const reply = (status, data) => inertResponse(config, status, status === 204 ? Buffer.alloc(0)
+    : Buffer.from(typeof data === 'string' ? data : JSON.stringify(data)));
   if (mode === 'unpin' && method === 'get' && url === '/server-information') return reply(200, { version: '9.2.0', buildNumber: 9200, baseUrl: 'https://wiki.fixture.test' });
   const match = /^\/content\/(301|302|303)(\/child\/page)?$/.exec(url);
   if (!match) deny();

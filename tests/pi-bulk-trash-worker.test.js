@@ -9,15 +9,18 @@ const preload = require.resolve('./fixtures/pi-bulk-child-preload.cjs');
 const normalized = { operation: 'trash', pageIds: ['301', '302', '303'] };
 const policy = { spaces: ['ENG'], limits: DEFAULT_LIMITS };
 const marker = 'inert-fixture-private-marker';
+const { testPermission } = require('./fixtures/pi-bulk-permission.cjs');
 function harness(mode) {
   const children = []; const wires = []; const progress = [];
   const options = { env: { CONFLUENCE_PI_WRITES: 'true', CONFLUENCE_PI_WRITE_SPACES: 'ENG', NODE_OPTIONS: 'forbidden' },
+    ...(mode === 'missing-binding' ? {} : { permission: testPermission('trash', { mode }) }),
     projectRoot: root, onProgress: event => progress.push(event) };
   const supervisor = createBulkSupervisor({ packageRoot: root, spawn(exe, argv, opts) {
     const role = children.length ? 'apply' : 'plan';
     expect(children.every(c => c.closed)).toBe(true);
     expect([exe, argv, opts.shell, opts.cwd]).toEqual([process.execPath, [path.join(root, `lib/pi/bulk/${role}-worker.js`)], false, root]);
-    expect(Object.keys(opts.env).sort()).toEqual(['CONFLUENCE_PI_WRITES', 'CONFLUENCE_PI_WRITE_SPACES', 'PI_BULK_ROLE', 'PI_BULK_RUN_ID', 'PI_BULK_SCOPE_KEY'].sort());
+    const binding = mode === 'missing-binding' ? [] : ['PI_BULK_GENERATION', 'PI_BULK_PERMISSION'];
+    expect(Object.keys(opts.env).sort()).toEqual([...binding, 'PI_BULK_ROLE', 'PI_BULK_RUN_ID', 'PI_BULK_SCOPE_KEY'].sort());
     const child = spawn(exe, ['--require', preload, ...argv], { ...opts, env: { ...opts.env, FIXTURE_CASE: mode }, stdio: [...opts.stdio, 'pipe'] });
     const rec = { trace: '', stdout: '', closed: false }; children.push(rec);
     child.stdio[4].on('data', b => { rec.trace += b; });
@@ -25,7 +28,7 @@ function harness(mode) {
     child.once('close', () => { rec.closed = true; });
     return child;
   } });
-  const plan = () => supervisor.plan({ ...options, normalized, policy });
+  const plan = (requested = normalized) => supervisor.plan({ ...options, normalized: requested, policy });
   async function run() {
     const frozen = sealPlan({ planId: 'fixture', issuedAt: Date.now(), normalized, policy, draft: await plan() });
     return supervisor.apply({ ...options, plan: frozen, approved: deriveApproval(frozen, normalized.pageIds),
@@ -35,17 +38,32 @@ function harness(mode) {
 }
 const lines = text => text.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
 
-test.each(['pin', 'unpin', 'auth', 'swap', 'drift'])('two_worker_child_first_trash_requires_exact_proof: %s', async mode => {
+test('a production worker ignores legacy env grants without a parent permission binding', async () => {
+  const h = harness('missing-binding');
+  await expect(h.plan()).rejects.toThrow();
+  expect(lines(h.children[0].trace)).toEqual([]);
+});
+
+test('production worker independently refuses purge before config or reads, even with a signed fixture context', async () => {
+  const h = harness('pin');
+  await expect(h.plan({ operation: 'purge_versions', pageId: '301' })).rejects.toMatchObject({ code: 'UNSUPPORTED_PURGE_IDENTITY' });
+  expect(lines(h.children[0].trace)).toEqual([]);
+});
+
+test.each(['pin', 'unpin', 'auth', 'swap', 'credential-swap', 'drift'])('two_worker_child_first_trash_requires_exact_proof: %s', async mode => {
   const h = harness(mode); const result = await h.run();
   expect(h.children).toHaveLength(2);
   const [plan, apply] = h.children.map(c => lines(c.trace));
   expect(plan[0]).toEqual(['config']); expect(apply[0]).toEqual(['config']);
   expect(plan.slice(1).every(([method]) => method === 'get')).toBe(true);
   expect(plan.some(([,url]) => url === '/server-information')).toBe(mode === 'unpin');
-  expect(h.children.map(c => lines(c.stdout).slice(0, 2).map(f => f.kind))).toEqual([['hello', 'configured'], ['hello', 'configured']]);
+  const bindingDrift = ['swap', 'credential-swap'].includes(mode);
+  expect(h.children.map(c => lines(c.stdout).slice(0, 2).map(f => f.kind))).toEqual([['hello', 'configured'],
+    ['hello', bindingDrift ? 'stopped' : 'configured']]);
+  if (bindingDrift) expect(apply).toEqual([['config']]);
   expect(JSON.stringify([h.children, result, h.wires, h.progress])).not.toContain(marker);
   const mutations = apply.filter(([method,,params]) => method === 'delete' || params?.status === 'any' || method === 'post');
-  const ids = ['swap','drift'].includes(mode) ? [] : mode === 'auth' ? ['302','303'] : ['302','303','301'];
+  const ids = bindingDrift || mode === 'drift' ? [] : mode === 'auth' ? ['302','303'] : ['302','303','301'];
   expect(mutations).toEqual(ids.flatMap(id => [['delete', `/content/${id}`, { status: 'current' }], ['get', `/content/${id}`, { status: 'any', expand: 'space' }]]));
   expect(result.rows.map(r => r.status)).toEqual(!ids.length ? Array(3).fill('NOT ATTEMPTED') : mode === 'auth' ? ['TRASHED','UNKNOWN','NOT ATTEMPTED'] : Array(3).fill('TRASHED'));
   expect(result.complete).toBe(ids.length === 3);

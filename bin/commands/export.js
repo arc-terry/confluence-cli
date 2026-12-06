@@ -5,6 +5,33 @@ const { sanitizeFilename } = require('../../lib/file-utils');
 
 const EXPORT_MARKER = '.confluence-export.json';
 
+function strictOutputPath(fs, path, base, ...parts) {
+  const refused = () => Object.assign(new Error('Unsafe export/download output path.'), { code: 'PROJECT_PATH' });
+  const invalidComponent = component => component === '..' || (path.sep === '\\' && component !== '.'
+    && (/:|[ .]$/.test(component) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(component)));
+  if (parts.some(part => typeof part !== 'string' || part.includes('\0') || path.isAbsolute(part)
+    || path.win32.isAbsolute(part) || part.split(/[\\/]/).some(invalidComponent))) throw refused();
+  const root = path.resolve(base);
+  const target = path.resolve(root, ...parts);
+  const relative = path.relative(root, target);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw refused();
+  // Existing aliases are unsafe below the chosen root, including dangling
+  // links and hard-linked final files (which existsSync would not distinguish).
+  let current = root;
+  for (const component of relative.split(path.sep)) {
+    current = path.join(current, component);
+    const entry = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!entry) break;
+    if (entry.isSymbolicLink() || (!entry.isDirectory()
+      && (current !== target || !entry.isFile() || entry.nlink !== 1))) throw refused();
+  }
+  return target;
+}
+
+function safeDownloadName(filename) {
+  return sanitizeFilename(filename).replace(/^\.+/, '').trim() || 'unnamed';
+}
+
 function writeExportMarker(fs, path, exportDir, meta) {
   const marker = {
     exportedAt: new Date().toISOString(),
@@ -12,7 +39,7 @@ function writeExportMarker(fs, path, exportDir, meta) {
     title: meta.title,
     tool: 'confluence-cli',
   };
-  fs.writeFileSync(path.join(exportDir, EXPORT_MARKER), JSON.stringify(marker, null, 2));
+  fs.writeFileSync(strictOutputPath(fs, path, exportDir, EXPORT_MARKER), JSON.stringify(marker, null, 2));
 }
 
 function isExportDirectory(fs, path, dir) {
@@ -20,7 +47,7 @@ function isExportDirectory(fs, path, dir) {
 }
 
 function uniquePathFor(fs, path, dir, filename) {
-  const safeFilename = sanitizeFilename(filename);
+  const safeFilename = safeDownloadName(filename);
   const parsed = path.parse(safeFilename);
   let attempt = path.join(dir, safeFilename);
   let counter = 1;
@@ -30,7 +57,7 @@ function uniquePathFor(fs, path, dir, filename) {
     attempt = path.join(dir, nextName);
     counter += 1;
   }
-  return attempt;
+  return strictOutputPath(fs, path, dir, path.basename(attempt));
 }
 
 function writeStream(fs, stream, targetPath) {
@@ -51,6 +78,7 @@ function sanitizeTitle(value) {
   const cleaned = value
     // eslint-disable-next-line no-control-regex
     .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
+    .trim()
     .replace(/^\.+/, '')
     .trim();
   return cleaned || fallback;
@@ -142,7 +170,9 @@ async function exportRecursive(client, fs, path, pageId, options) {
   // 6. Overwrite — remove existing root export directory for a clean slate
   if (options.overwrite) {
     const rootFolderName = sanitizeTitle(rootPage.title);
-    const rootExportDir = path.join(baseDir, rootFolderName);
+    const rootExportDir = strictOutputPath(fs, path, baseDir, rootFolderName);
+    strictOutputPath(fs, path, baseDir, rootFolderName, contentFile);
+    strictOutputPath(fs, path, baseDir, rootFolderName, EXPORT_MARKER);
     if (fs.existsSync(rootExportDir)) {
       if (!isExportDirectory(fs, path, rootExportDir)) {
         throw new Error(`Refusing to overwrite "${rootExportDir}" - it was not created by confluence-cli (missing ${EXPORT_MARKER}).`);
@@ -160,7 +190,8 @@ async function exportRecursive(client, fs, path, pageId, options) {
     console.log(`[${exported}/${totalPages}] Exporting: ${chalk.blue(page.title)}`);
 
     const folderName = sanitizeTitle(page.title);
-    let exportDir = path.join(dir, folderName);
+    const relativeParent = path.relative(baseDir, dir);
+    let exportDir = strictOutputPath(fs, path, baseDir, relativeParent, folderName);
 
     // Handle duplicate sibling folder names
     if (fs.existsSync(exportDir)) {
@@ -168,8 +199,11 @@ async function exportRecursive(client, fs, path, pageId, options) {
       while (fs.existsSync(`${exportDir} (${counter})`)) {
         counter += 1;
       }
-      exportDir = `${exportDir} (${counter})`;
+      exportDir = strictOutputPath(fs, path, baseDir, relativeParent, `${folderName} (${counter})`);
     }
+    const relativeExport = path.relative(baseDir, exportDir);
+    strictOutputPath(fs, path, baseDir, relativeExport, contentFile);
+    strictOutputPath(fs, path, baseDir, relativeExport, EXPORT_MARKER);
     fs.mkdirSync(exportDir, { recursive: true });
 
     // Fetch content and write
@@ -181,7 +215,7 @@ async function exportRecursive(client, fs, path, pageId, options) {
     const referencedAttachments = options.referencedOnly
       ? (client._referencedAttachments || new Set())
       : null;
-    fs.writeFileSync(path.join(exportDir, contentFile), content);
+    fs.writeFileSync(strictOutputPath(fs, path, baseDir, relativeExport, contentFile), content);
 
     // Download attachments
     if (!options.skipAttachments) {
@@ -190,13 +224,14 @@ async function exportRecursive(client, fs, path, pageId, options) {
 
       if (filtered.length > 0) {
         const attachmentsDirName = options.attachmentsDir || 'attachments';
-        const attachmentsDir = path.join(exportDir, attachmentsDirName);
-        fs.mkdirSync(attachmentsDir, { recursive: true });
-
+        const attachmentsDir = strictOutputPath(fs, path, baseDir, relativeExport, attachmentsDirName);
         for (const attachment of filtered) {
           const targetPath = uniquePathFor(fs, path, attachmentsDir, attachment.title);
+          const relative = path.relative(baseDir, targetPath);
+          strictOutputPath(fs, path, baseDir, relative);
+          fs.mkdirSync(attachmentsDir, { recursive: true });
           const dataStream = await client.downloadAttachment(page.id, attachment);
-          await writeStream(fs, dataStream, targetPath);
+          await writeStream(fs, dataStream, strictOutputPath(fs, path, baseDir, relative));
         }
       }
     }
@@ -228,6 +263,7 @@ async function exportRecursive(client, fs, path, pageId, options) {
   let rootDir;
   try {
     rootDir = await exportPage(rootPage, baseDir);
+    strictOutputPath(fs, path, baseDir, path.relative(baseDir, rootDir), EXPORT_MARKER);
     writeExportMarker(fs, path, rootDir, { pageId, title: rootPage.title });
   } catch (error) {
     failures.push({ id: rootPage.id, title: rootPage.title, error: error.message });
@@ -286,9 +322,10 @@ function registerExportCommand(program, { withClient }) {
       const pageInfo = await client.getPageInfo(pageId);
       const baseDir = path.resolve(options.dest || '.');
       const folderName = sanitizeTitle(pageInfo.title || 'page');
-      const exportDir = path.join(baseDir, folderName);
+      const exportDir = strictOutputPath(fs, path, baseDir, folderName);
       const contentFile = options.file || `page.${contentExt}`;
-      const contentPath = path.join(exportDir, contentFile);
+      const contentPath = strictOutputPath(fs, path, baseDir, folderName, contentFile);
+      strictOutputPath(fs, path, baseDir, folderName, EXPORT_MARKER);
 
       if (options.dryRun) {
         console.log(chalk.yellow('Dry run — no files written.'));
@@ -306,6 +343,8 @@ function registerExportCommand(program, { withClient }) {
         ? (client._referencedAttachments || new Set())
         : null;
 
+      strictOutputPath(fs, path, baseDir, folderName, contentFile);
+      strictOutputPath(fs, path, baseDir, folderName, EXPORT_MARKER);
       if (options.overwrite && fs.existsSync(exportDir)) {
         if (!isExportDirectory(fs, path, exportDir)) {
           throw new Error(`Refusing to overwrite "${exportDir}" - it was not created by confluence-cli (missing ${EXPORT_MARKER}).`);
@@ -329,15 +368,17 @@ function registerExportCommand(program, { withClient }) {
           console.log(chalk.yellow('No attachments to download.'));
         } else {
           const attachmentsDirName = options.attachmentsDir || 'attachments';
-          const attachmentsDir = path.join(exportDir, attachmentsDirName);
-          fs.mkdirSync(attachmentsDir, { recursive: true });
+          const attachmentsDir = strictOutputPath(fs, path, baseDir, folderName, attachmentsDirName);
 
           let downloaded = 0;
           for (const attachment of filtered) {
             const targetPath = uniquePathFor(fs, path, attachmentsDir, attachment.title);
+            const relative = path.relative(baseDir, targetPath);
+            strictOutputPath(fs, path, baseDir, relative);
+            fs.mkdirSync(attachmentsDir, { recursive: true });
             // Pass the full attachment object so downloadAttachment can use downloadLink directly
             const dataStream = await client.downloadAttachment(pageId, attachment);
-            await writeStream(fs, dataStream, targetPath);
+            await writeStream(fs, dataStream, strictOutputPath(fs, path, baseDir, relative));
             downloaded += 1;
             console.log(`⬇️  ${chalk.green(attachment.title)} -> ${chalk.gray(targetPath)}`);
           }
@@ -355,6 +396,8 @@ module.exports.EXPORT_MARKER = EXPORT_MARKER;
 module.exports.writeExportMarker = writeExportMarker;
 module.exports.isExportDirectory = isExportDirectory;
 module.exports.uniquePathFor = uniquePathFor;
+module.exports.strictOutputPath = strictOutputPath;
+module.exports.safeDownloadName = safeDownloadName;
 module.exports.writeStream = writeStream;
 module.exports.sanitizeTitle = sanitizeTitle;
 module.exports.filterAttachments = filterAttachments;

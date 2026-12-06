@@ -1,6 +1,6 @@
 const { spawnSync } = require('node:child_process');
 const { program } = require('../bin/confluence');
-const { buildArgs } = require('../lib/pi/operation-policy');
+const { buildArgs, buildPiReadArgs } = require('../lib/pi/operation-policy');
 
 const INPUTS = Object.freeze({
   confluence_read: { pageId: '123', format: 'markdown' },
@@ -51,6 +51,22 @@ test.each(Object.entries(INPUTS))('%s generated argv is accepted by the real Com
   const { parsed } = parseWithRealCommand(argv);
 
   expect(parsed.unknown).toEqual([]);
+});
+
+test('typed read data cannot become global or subcommand option authority', () => {
+  // Parser only: replace callbacks before invoking the actual Commander root.
+  const r = spawnSync(process.execPath, ['-e', `
+    const { program } = require('./bin/confluence');
+    const { buildPiReadArgs } = require('./lib/pi/operation-policy');
+    const command = program.commands.find(cmd => cmd.name() === 'find');
+    command.action((title, options) => process.stdout.write(JSON.stringify({ title, space: options.space,
+      profile: program.opts().profile ?? null })));
+    program.parse(buildPiReadArgs('confluence_find', { title: '--json', space: '--profile=synthetic', profile: 'ignored' }), { from: 'user' });
+  `], { cwd: require('node:path').resolve(__dirname, '..'), env: process.env, encoding: 'utf8' });
+  expect(r.stderr).toEqual('');
+  expect(r.status).toBe(0);
+  expect(JSON.parse(r.stdout)).toEqual({ title: '--json', space: '--profile=synthetic', profile: null });
+  expect(() => buildPiReadArgs('confluence_trash_page_status', {})).toThrow();
 });
 
 function runMockedTrash(operation, failure) {

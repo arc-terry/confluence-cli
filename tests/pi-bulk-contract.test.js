@@ -86,7 +86,9 @@ test('copy_and_purge_bind_exact_facts_and_do_not_accept_selection_or_leak_tokens
 
 test('closed_canonical_facts_budgets_and_sorted_key_digests', () => {
   const args = fixture();
-  args.policy.spaces = [' doc ', 'DOC'];
+  args.policy.spaces = ['DOC', 'DOC'];
+  invalid(() => sealPlan({ ...args, policy: { ...args.policy, spaces: ['doc'] } }));
+  invalid(() => sealPlan({ ...args, policy: { ...args.policy, spaces: [' DOC '] } }));
   const plan = sealPlan(args);
   expect(plan.policy.spaces).toEqual(['DOC']);
   const reversed = Object.fromEntries(Object.entries(fixture()).reverse());

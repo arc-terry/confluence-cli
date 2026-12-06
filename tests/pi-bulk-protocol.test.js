@@ -455,7 +455,7 @@ test('first cutoff is not reapplied after dispatch; revoked policy still blocks 
   expect(statuses(await result)).toEqual(['TRASHED', 'TRASHED', 'NOT ATTEMPTED']);
   expect(h.permits()).toEqual([0, 1]);
   expect(h.spawn.mock.calls[0]).toEqual([process.execPath, [path.join(packageRoot, 'lib/pi/bulk/apply-worker.js')],
-    { cwd: projectRoot, shell: false, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], env: { PATH: '/test-bin', CONFLUENCE_PI_WRITES: 'true', PI_BULK_SCOPE_KEY: '1'.repeat(64), PI_BULK_RUN_ID: runId, PI_BULK_ROLE: 'apply' } }]);
+    { cwd: projectRoot, shell: false, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], env: { PI_BULK_SCOPE_KEY: '1'.repeat(64), PI_BULK_RUN_ID: runId, PI_BULK_ROLE: 'apply' } }]);
 });
 
 test('planner returns checked draft only after terminal close; no planner-minted approval', async () => {

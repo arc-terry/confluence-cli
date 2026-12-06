@@ -1,8 +1,11 @@
 // Scenario functions execute in the ESM subprocess's `setup` scope, not Jest.
 /* global assert, path, dir, root, jiti, Value, harness, input, scope, page, draft, exact, rejects, framed, deferred, turn, createLedger, createBulkSupervisor, withConfirmation, phraseFor, deriveApproval, spawn */
 const { spawnSync } = require('node:child_process');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const hostPath = require('node:path');
 
-// Only register against this private stub. No public entrypoint imports/cutover.
+// Exercise the private harness and check the public inventory separately.
 const setup = String.raw`
 /* global queueMicrotask, AbortController */
 import process from 'node:process';
@@ -36,6 +39,10 @@ const input = { operation: 'trash', pageIds: ['301','302','303','304'] };
 const exact = plan => { const selectedIds = plan.normalized.operation === 'trash' ? ['303','301','302'] : undefined; return { ...(selectedIds ? { selectedIds } : {}), typedPhrase: phraseFor(plan, deriveApproval(plan, selectedIds)) }; };
 function harness(overrides = {}) {
   const env = { CONFLUENCE_PI_WRITES: 'true', CONFLUENCE_PI_WRITE_SPACES: 'ENG' };
+  const saved = { grants: { ENG: ['bulk.trash','bulk.copy_tree'] } };
+  const { createPiPermissionRuntime } = require('./lib/pi/permission-runtime');
+  const { observation } = require('./tests/fixtures/pi-bulk-permission.cjs');
+  const runtime = createPiPermissionRuntime({ loadProfile: () => ({ ...observation(overrides.fixtureKind ?? 'trash', { mode: overrides.fixtureMode ?? 'pin' }), grants: saved.grants }) });
   const time = { wall: 1000, mono: 20 };
   const clock = { wallMs: () => time.wall, monoMs: () => time.mono };
   const calls = []; const tools = {}; const hooks = {}; let id = 0;
@@ -44,15 +51,15 @@ function harness(overrides = {}) {
     calls.push(['apply', options]); options.assertPermit();
     return createLedger(options.plan, options.approved).finish('ABORTED', 0);
   } };
-  const deps = { env, packageRoot: root, clock, randomId: () => 'plan-' + ++id, supervisor, showReview: async (_ctx, plan) => exact(plan), ...overrides };
+  const deps = { env, runtime, packageRoot: root, clock, randomId: () => 'plan-' + ++id, supervisor, showReview: async (_ctx, plan) => exact(plan), ...overrides };
   registerBulkTools({ registerTool: t => { assert(!tools[t.name]); tools[t.name] = t; }, on: (name, fn) => { hooks[name] = fn; } }, deps);
   const execute = (name, args, c = ctx, signal, update) => tools['confluence_bulk_' + name].execute('call', args, signal, update, c);
-  return { env, time, clock, calls, ctx, tools, hooks, deps, execute, plan: async () => (await execute('plan', input)).details.planId };
+  return { env, runtime, saved, time, clock, calls, ctx, tools, hooks, deps, execute, plan: async () => (await execute('plan', input)).details.planId };
 }
 const rejects = async (fn, code) => assert.rejects(fn, e => !code || e.code === code);
 // A complete framed child double: real supervisor, ACK lineage, permits and ledger.
 function framed(clock, mode = 'loss', before = () => {}, planDraft = draft) {
-  const spawns = []; const frames = [];
+  const spawns = []; const frames = []; const kills = [];
   const supervisor = createBulkSupervisor({ packageRoot: root, clock, spawn(exe, argv, opts) {
     const role = opts.env.PI_BULK_ROLE; spawns.push(role);
     const child = new EventEmitter(); let seq = 0; let init; let approved; let index = 0; let closed = false; let purgeAck = false;
@@ -77,17 +84,63 @@ function framed(clock, mode = 'loss', before = () => {}, planDraft = draft) {
         if (purgeAck) { const permitSeq = purgeAck; purgeAck = false; send('evidence', item({ event: 'purge_absent', permitSeq, afterSeq: f.seq })); }
         else { index++; if (index === approved.rows.length) { send('done'); close(); } else intent(f.seq); }
       }
-      if (f.kind === 'abort') close();
+      if (f.kind === 'abort' && mode !== 'unproven-exit') close();
     }); } });
     child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdio = [child.stdin, child.stdout, child.stderr, new PassThrough()];
-    child.kill = () => { close(); return true; };
+    child.kill = signal => { kills.push(signal); if (mode !== 'unproven-exit') close(); return true; };
     queueMicrotask(() => send('hello', { role })); return child;
   } });
-  return { supervisor, spawns, frames };
+  return { supervisor, spawns, frames, kills };
 }
 `;
 
 const cases = {
+  async bulk_full_policy_refuses_bound_material_before_worker_start() {
+    const h = harness();
+    h.saved.grants['inert-fixture-private-marker'] = ['bulk.trash'];
+    const view = h.runtime.reload();
+    assert.deepEqual(Object.keys(view.grants), ['ENG']);
+    await rejects(() => h.execute('plan', input), 'AUTH_MATERIAL_REFUSED');
+    assert.equal(h.calls.length, 0);
+    const { bindPiPermissionBulk } = require('./lib/pi/permission-runtime');
+    const { DEFAULT_LIMITS } = require('./lib/pi/write-authorization');
+    const f = framed(h.clock);
+    const permission = bindPiPermissionBulk(h.runtime, view.generation, 'bulk.trash');
+    await rejects(() => f.supervisor.plan({ normalized: input, projectRoot: root, env: h.env, permission,
+      policy: { spaces: permission.spaces, limits: DEFAULT_LIMITS } }), 'PERMIT_DENIED');
+    assert.deepEqual(f.spawns, []);
+    assert.deepEqual(f.frames, []);
+  },
+  async bulk_refuses_bound_material_formed_by_label_projection_before_issuing() {
+    const h = harness();
+    const draftWithJoinedLabel = { ...draft, rows: draft.rows.map(row => ({ ...row,
+      title: 'inert-fixture-' + String.fromCharCode(0x202e) + 'private-marker' })) };
+    h.deps.supervisor.plan = async () => draftWithJoinedLabel;
+    await rejects(() => h.execute('plan', input), 'AUTH_MATERIAL_REFUSED');
+    await rejects(() => h.execute('apply', { planId: 'plan-1' }), 'BULK_PLAN_NOT_FOUND');
+  },
+  async bulk_blocks_relative_config_selectors_before_fixed_spawn() {
+    for (const [key, value] of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'CONFLUENCE_CONFIG_DIR']
+      .map(key => [key, 'relative-fixture/config']).concat([['HOME', ''], ['USERPROFILE', '']])) {
+      const f = framed(harness().clock);
+      const h = harness({ supervisor: f.supervisor });
+      h.env[key] = value;
+      await rejects(() => h.execute('plan', input), 'CONFIG_FAILED');
+      assert.deepEqual(f.spawns, []);
+      assert.deepEqual(f.frames, []);
+    }
+  },
+  async bulk_blocks_bound_material_in_actual_forwarded_selectors() {
+    const marker = 'inert-fixture-private-marker';
+    for (const key of ['CONFLUENCE_PROFILE', 'HOME', 'USERPROFILE', 'CONFLUENCE_CONFIG_DIR', 'XDG_CONFIG_HOME']) {
+      const f = framed(harness().clock);
+      const h = harness({ supervisor: f.supervisor });
+      h.env[key] = key === 'CONFLUENCE_PROFILE' ? marker : path.join(root, marker);
+      await rejects(() => h.execute('plan', input), 'PERMIT_DENIED');
+      assert.deepEqual(f.spawns, []);
+      assert.deepEqual(f.frames, []);
+    }
+  },
   async strict_schema_and_runtime_reject_extra_wrong_types_and_operations() {
     const h = harness();
     const invalid = [null, {}, { operation: 'delete', pageIds: ['301'] }, { ...input, extra: true }, { ...input, pageId: '301' },
@@ -209,16 +262,12 @@ const cases = {
     assert.deepEqual(h.calls.map(c => c[0]), ['plan']);
   },
   async public_plan_describes_material_consequences_without_private_purge_keys() {
-    for (const operation of ['trash','copy_tree','purge_versions']) {
+    for (const operation of ['trash','copy_tree']) {
       const h = harness();
       let args = input;
       if (operation === 'copy_tree') {
         args = { operation, sourcePageId: '301', targetParentId: '900' };
         h.deps.supervisor.plan = async () => ({ scope, destination: { ...page('900'), ancestorIds: [] }, rows: [{ ...page('301'), itemKey: '301', childIds: [], ancestorIds: [], depth: 0, storageSha256: 'b'.repeat(64), newTitle: 'Untrusted page (Copy)' }] });
-      }
-      if (operation === 'purge_versions') {
-        args = { operation, pageId: '301' };
-        h.deps.supervisor.plan = async () => ({ scope, rows: [{ itemKey: 'private-old-snapshot', pageId: '301', number: 1 }], keeper: { itemKey: 'private-keeper', number: 2, page: { ...page('301'), version: 2 } } });
       }
       const result = await h.execute('plan', args); const text = result.content[0].text;
       assert.match(text, operation === 'trash' ? /trash only/i : operation === 'copy_tree' ? /no attachments/i : /irreversible/i);
@@ -274,17 +323,34 @@ const cases = {
       assert.equal(h.calls.length, 1);
     }
   },
+  async checked_generation_and_save_only_apply_to_the_registered_tools() {
+    const h = harness({ showReview: async (_ctx, plan) => { h.runtime.reload(); return exact(plan); } });
+    h.saved.grants = {};
+    const id = await h.plan(); // saving does not activate a permissions edit
+    await rejects(() => h.execute('apply', { planId: id }), 'STALE_GENERATION');
+    assert.equal(h.calls.filter(c => c[0] === 'apply').length, 0);
+    await rejects(() => h.plan(), 'NOT_ALLOWED'); // old env flags confer nothing
+  },
+  async host_refuses_production_purge_before_worker_start() {
+    const h = harness();
+    h.saved.grants = { ENG: ['bulk.purge_versions'] };
+    h.runtime.reload();
+    await rejects(() => h.execute('plan', { operation: 'purge_versions', pageId: '301' }), 'UNSUPPORTED_PURGE_IDENTITY');
+    assert.equal(h.calls.length, 0);
+  },
   async write_gates_apply_to_plan_and_are_rechecked_after_review() {
-    for (const patch of [{ CONFLUENCE_READ_ONLY: 'true' }, { CONFLUENCE_PI_WRITES: 'false' }, { CONFLUENCE_PI_WRITE_SPACES: '*' }, { CONFLUENCE_PI_MAX_BODY_BYTES: '0' }]) {
+    for (const patch of [{ CONFLUENCE_READ_ONLY: 'true' }, { CONFLUENCE_PI_MAX_BODY_BYTES: '0' }]) {
       const h = harness(); Object.assign(h.env, patch); await rejects(() => h.plan()); assert.equal(h.calls.length, 0);
       const k = harness({ showReview: async (_ctx, plan) => { Object.assign(k.env, patch); return exact(plan); } });
       const id = await k.plan(); await rejects(() => k.execute('apply', { planId: id })); assert.equal(k.calls.length, 1);
       await rejects(() => k.execute('apply', { planId: id }), 'BULK_PLAN_NOT_FOUND');
     }
-    const h = harness(); h.env.CONFLUENCE_PI_WRITE_SPACES = 'OTHER'; await rejects(() => h.plan());
+    const h = harness(); h.env.CONFLUENCE_PI_WRITE_SPACES = 'OTHER'; h.env.CONFLUENCE_PI_WRITES = 'false';
+    await h.execute('apply', { planId: await h.plan() }); // no legacy authority, including legacy denials
+    assert.equal(h.calls.length, 2);
   },
   async policy_equality_not_only_containment_at_every_permit() {
-    for (const patch of [{ CONFLUENCE_PI_WRITE_SPACES: 'ENG,ALT' }, { CONFLUENCE_PI_MAX_BODY_BYTES: '100' }, { CONFLUENCE_READ_ONLY: 'true' }]) {
+    for (const patch of [{ CONFLUENCE_PI_MAX_BODY_BYTES: '100' }, { CONFLUENCE_READ_ONLY: 'true' }]) {
       const h = harness(); const wire = framed(h.clock, 'full', f => { if (f.kind === 'recorded') Object.assign(h.env, patch); });
       h.deps.supervisor.plan = wire.supervisor.plan; h.deps.supervisor.apply = wire.supervisor.apply;
       const result = await h.execute('apply', { planId: await h.plan() });
@@ -401,13 +467,18 @@ const cases = {
     const wire = framed(h.clock, 'full', f => {
       if (f.kind === 'recorded' && ++acks % 2 === 0 && acks < 200) { h.time.mono += 34999; h.time.wall += 34999; }
     }, purgeDraft);
-    h.deps.supervisor.plan = wire.supervisor.plan; h.deps.supervisor.apply = wire.supervisor.apply;
-    const planned = await h.execute('plan', { operation: 'purge_versions', pageId: '301', throttleSeconds: 5 });
-    const result = await h.execute('apply', { planId: planned.details.planId });
-    assert.equal(result.details.complete, true); assert.equal(result.details.rows.length, 100);
-    assert(result.details.rows.every(r => r.status === 'DELETED' && r.verification === 'verified_absent'));
+    const { sealPlan, normalizePlanInput } = require('./lib/pi/bulk/contract');
+    const { DEFAULT_LIMITS } = require('./lib/pi/write-authorization');
+    const normalized = normalizePlanInput({ operation: 'purge_versions', pageId: '301', throttleSeconds: 5 });
+    const policy = { spaces: ['ENG'], limits: DEFAULT_LIMITS };
+    const draft = await wire.supervisor.plan({ projectRoot: root, normalized, policy, env: {} });
+    const plan = sealPlan({ planId: 'synthetic-purge', issuedAt: h.time.wall, normalized, policy, draft });
+    const result = await wire.supervisor.apply({ projectRoot: root, plan, approved: deriveApproval(plan),
+      startDeadlineMonoMs: h.time.mono + 300000, assertPermit() {}, env: {} });
+    assert.equal(result.complete, true); assert.equal(result.rows.length, 100);
+    assert(result.rows.every(r => r.status === 'DELETED' && r.verification === 'verified_absent'));
     assert.equal(wire.frames.filter(f => f.kind === 'permit').length, 100);
-    assert(result.details.elapsedMs > 300000);
+    assert(result.elapsedMs > 300000);
   },
   async version_mismatch_and_cancellation_never_spawn_apply() {
     const h = harness(); const wire = framed(h.clock, 'full', (f, child) => {
@@ -500,7 +571,7 @@ const cases = {
       const rec = { trace: '', control: '' }; records.push(rec);
       child.stdio[4].on('data', b => { rec.trace += b; }); child.stdout.on('data', b => { rec.control += b; }); return child;
     } });
-    const h = harness({ supervisor, clock: { wallMs: Date.now, monoMs: () => performance.now() } });
+    const h = harness({ supervisor, fixtureKind: 'copy', clock: { wallMs: Date.now, monoMs: () => performance.now() } });
     const planned = await h.execute('plan', { operation: 'copy_tree', sourcePageId: '410', targetParentId: '900', delayMs: 0 });
     const result = await h.execute('apply', { planId: planned.details.planId });
     assert.equal(records.length, 2); assert(records[1].trace.includes('held-adapter-gate'));
@@ -510,13 +581,297 @@ const cases = {
     assert.equal(result.details.rows[0].reason, 'PLAN_EXPIRED');
     assert(!JSON.stringify(result).includes('private-marker'));
   },
+  async reload_retires_external_worker_queued_post_and_preserves_admitted_proof() {
+    for (const mode of ['retire-queued', 'retire-admitted', 'stop-then-reload']) {
+      const records = []; let h; let reload; let exited = false;
+      const stopping = mode === 'stop-then-reload'; const stop = new AbortController();
+      const watch = mode === 'retire-queued' ? 'held-adapter' : 'held-response';
+      const supervisor = createBulkSupervisor({ packageRoot: root, spawn(exe, argv, opts) {
+        const child = spawn(exe, ['--require', path.join(root, 'tests/fixtures/pi-bulk-copy-preload.cjs'), ...argv], {
+          ...opts, env: { ...opts.env, FIXTURE_CASE: stopping ? 'retire-admitted' : mode, FIXTURE_FAMILY: 'v1' }, stdio: [...opts.stdio, 'pipe'],
+        });
+        const record = { trace: '' }; records.push(record);
+        if (opts.env.PI_BULK_ROLE === 'apply') child.once('exit', () => { exited = true; });
+        child.stdio[4].on('data', b => {
+          record.trace += b;
+          if (!reload && record.trace.includes(watch)) {
+            if (stopping) stop.abort();
+            reload = h.runtime.reload();
+          }
+        });
+        return child;
+      } });
+      h = harness({ supervisor, fixtureKind: 'copy', clock: { wallMs: Date.now, monoMs: () => performance.now() } });
+      const planned = await h.execute('plan', { operation: 'copy_tree', sourcePageId: '410', targetParentId: '900', delayMs: 0 });
+      const result = await h.execute('apply', { planId: planned.details.planId }, h.ctx, stop.signal);
+      assert.equal((await reload).status, 'loaded');
+      assert.equal(exited, true);
+      const writes = records[1].trace.trim().split('\n').map(JSON.parse).filter(r => r[0] === 'post');
+      assert.equal(writes.length, mode === 'retire-queued' ? 0 : 1);
+      assert.deepEqual(result.details.rows.map(row => row.status),
+        [mode === 'retire-queued' ? 'FAILED' : stopping ? 'UNKNOWN' : 'CREATED', 'NOT ATTEMPTED', 'NOT ATTEMPTED', 'NOT ATTEMPTED']);
+      if (mode === 'retire-queued') assert.equal(result.details.rows[0].dispatch, 'not_sent');
+      else assert.equal(result.details.rows[0].verification, stopping ? 'none' : 'created');
+    }
+  },
+  async reload_waits_for_actual_exit_when_an_external_worker_can_still_admit() {
+    const { bindPiPermissionClient } = require('./lib/pi/permission-runtime');
+    const held = deferred(); const admitted = deferred();
+    let child; let releaseRevoke; let exitSeen = false; const frames = []; let trace = '';
+    const supervisor = createBulkSupervisor({ packageRoot: root, spawn(exe, argv, opts) {
+      const applying = opts.env.PI_BULK_ROLE === 'apply';
+      const worker = spawn(exe, ['--require', path.join(root, 'tests/fixtures/pi-bulk-copy-preload.cjs'), ...argv], {
+        ...opts, env: { ...opts.env, FIXTURE_CASE: 'retire-delayed', FIXTURE_FAMILY: 'v1' }, stdio: [...opts.stdio, 'pipe', ...(applying ? ['pipe'] : [])],
+      });
+      worker.stdio[4].on('data', bytes => {
+        if (!applying) return;
+        trace += bytes;
+        if (trace.includes('held-adapter')) held.resolve();
+        if (trace.includes('held-response')) admitted.resolve();
+      });
+      if (applying) {
+        child = worker;
+        worker.once('exit', () => { exitSeen = true; });
+        const write = worker.stdin.write.bind(worker.stdin);
+        worker.stdin.write = bytes => {
+          const frame = JSON.parse(bytes); frames.push(frame.kind);
+          if (frame.kind === 'revoke') { releaseRevoke = () => write(bytes); return true; }
+          return write(bytes);
+        };
+      }
+      return worker;
+    } });
+    const h = harness({ supervisor, fixtureKind: 'copy', clock: { wallMs: Date.now, monoMs: () => performance.now() } });
+    h.saved.grants.ENG.push('page.update');
+    const initial = h.runtime.reload();
+    const ordinary = bindPiPermissionClient(h.runtime, initial.generation, () => { throw new Error('No ordinary terminal'); });
+    const args = { operation: 'copy_tree', sourcePageId: '410', targetParentId: '900', delayMs: 0 };
+    const spare = (await h.execute('plan', args)).details.planId;
+    const planId = (await h.execute('plan', args)).details.planId;
+    const apply = h.execute('apply', { planId });
+    try {
+      await held.promise;
+      h.saved.grants = { OTHER: ['page.update'] };
+      const first = h.runtime.reload();
+      const second = h.runtime.reload();
+      assert.deepEqual(h.runtime.list(), { status: 'pending', generation: initial.generation + 1, grants: {} });
+      assert.equal(exitSeen, false);
+      assert.throws(() => ordinary.assertCurrent(), { code: 'STALE_GENERATION' });
+      assert.throws(() => bindPiPermissionClient(h.runtime, h.runtime.list().generation, () => {}), { code: 'STALE_GENERATION' });
+      await rejects(() => h.execute('plan', args), 'NOT_ALLOWED');
+      await rejects(() => h.execute('apply', { planId: spare }), 'BULK_PLAN_NOT_FOUND');
+      assert.equal(typeof releaseRevoke, 'function');
+      child.stdio[5].end('release'); // only the synthetic adapter gate, NOT retirement
+      await admitted.promise;
+      assert.equal(h.runtime.list().status, 'pending'); // old permit reached the inert terminal before revoke receipt
+      assert.equal(exitSeen, false);
+      h.saved.grants = { LATEST: ['page.update'] };
+      releaseRevoke(); releaseRevoke = undefined;
+      const [a, b] = await Promise.all([first, second]);
+      assert.equal(exitSeen, true);
+      assert.deepEqual(a, b);
+      assert.deepEqual(a.grants, { LATEST: ['page.update'] });
+      assert.equal(a.generation, initial.generation + 1);
+      assert.equal(h.runtime.allows(initial.generation, 'page.update', ['ENG']), false);
+      const result = await apply;
+      assert.deepEqual(result.details.rows.map(r => r.status), ['CREATED','NOT ATTEMPTED','NOT ATTEMPTED','NOT ATTEMPTED']);
+      assert.equal(frames.filter(kind => kind === 'permit').length, 1);
+    } finally {
+      if (child && !child.stdio[5].writableEnded) child.stdio[5].end('release');
+      releaseRevoke?.();
+      await apply;
+    }
+  },
+  async reload_stays_pending_after_error_pipe_close_timeout_and_kill_without_exit() {
+    const granted = deferred();
+    const h = harness(); const wire = framed(h.clock, 'unproven-exit', (f, child) => {
+      if (f.kind === 'permit') { granted.resolve(child); return false; }
+    });
+    Object.assign(h.deps.supervisor, wire.supervisor);
+    const apply = h.execute('apply', { planId: await h.plan() });
+    const child = await granted.promise;
+    const old = h.runtime.list().generation;
+    const pending = h.runtime.reload();
+    child.emit('error', new Error('synthetic child event'));
+    child.stdout.end();
+    child.emit('close', 0, null); // deliberately no valid exit event yet
+    child.emit('exit', null, 'not-an-os-signal');
+    assert.equal((await pending).status, 'pending');
+    const result = await apply;
+    assert.deepEqual(result.details.rows.map(r => r.status), ['UNKNOWN','NOT ATTEMPTED','NOT ATTEMPTED']);
+    assert.deepEqual(wire.kills, ['SIGTERM', 'SIGKILL']);
+    assert.equal(h.runtime.list().status, 'pending');
+    assert.equal((await h.runtime.reload()).status, 'pending');
+    assert.equal(h.runtime.list().generation, old + 1);
+    child.emit('exit', null, 'SIGKILL'); // only this synthetic OS event proves retirement
+    await turn();
+    assert.equal(h.runtime.list().status, 'loaded');
+    assert.equal(h.runtime.list().generation, old + 1);
+  },
+  async stop_without_reload_keeps_exclusive_apply_until_valid_exit() {
+    const parked = deferred(); let blocked = false;
+    const h = harness(); const wire = framed(h.clock, 'unproven-exit', (f, child) => {
+      if (f.kind === 'permit' && !blocked) { blocked = true; parked.resolve(child); return false; }
+    });
+    Object.assign(h.deps.supervisor, wire.supervisor);
+    const first = await h.plan(); const second = await h.plan(); const third = await h.plan();
+    const controller = new AbortController();
+    const running = h.execute('apply', { planId: first }, h.ctx, controller.signal);
+    const child = await parked.promise;
+    controller.abort();
+    const stopped = await running;
+    assert.equal(stopped.details.stopCode, 'ABORTED');
+    assert.deepEqual(stopped.details.rows.map(r => r.status), ['UNKNOWN','NOT ATTEMPTED','NOT ATTEMPTED']);
+    assert.equal(h.runtime.list().status, 'loaded'); // no reload to protect worker exclusion
+    const denied = await h.execute('apply', { planId: second });
+    assert.equal(denied.details.stopCode, 'PERMIT_DENIED');
+    assert.deepEqual(denied.details.rows.map(r => r.status), Array(3).fill('NOT ATTEMPTED'));
+    assert.equal(wire.spawns.filter(role => role === 'apply').length, 1);
+    assert.equal(wire.frames.filter(f => f.kind === 'permit').length, 1);
+    child.emit('exit', null, 'SIGKILL');
+    const recovered = await h.execute('apply', { planId: third });
+    assert.equal(recovered.details.complete, true);
+    assert.equal(wire.spawns.filter(role => role === 'apply').length, 2);
+  },
+  async missing_worker_streams_wait_for_trusted_lifecycle_evidence() {
+    const { ChildProcess } = require('node:child_process');
+    for (const evidence of ['native-no-process', 'generic-no-pid', 'pid-with-error']) {
+      const h = harness(); const wire = framed(h.clock);
+      let child; let reloaded; let listenersAtError;
+      const kills = [];
+      const supervisor = createBulkSupervisor({ packageRoot: root, clock: h.clock, spawn(exe) {
+        // An inert ChildProcess-shaped fixture; never spawn or exhaust resources.
+        child = new ChildProcess();
+        child.spawnfile = exe;
+        if (evidence === 'pid-with-error') child.pid = 12345;
+        child.kill = signal => { kills.push(signal); return true; };
+        reloaded = h.runtime.reload();
+        queueMicrotask(() => {
+          listenersAtError = [child.listenerCount('error'), child.listenerCount('exit')];
+          if (!listenersAtError[0]) return; // RED is a failed assertion, not an unhandled event
+          const error = evidence === 'generic-no-pid' ? new Error('synthetic IO error')
+            : Object.assign(new Error('synthetic spawn error'), { code: 'EMFILE', syscall: 'spawn ' + exe, path: exe });
+          child.emit('error', error);
+          child.emit('close', 0, null);
+        });
+        return child;
+      } });
+      Object.assign(h.deps.supervisor, { plan: wire.supervisor.plan, apply: supervisor.apply });
+      const result = await h.execute('apply', { planId: await h.plan() });
+      assert.deepEqual(listenersAtError, [1, 1]);
+      assert.equal(result.details.stopCode, 'SPAWN_FAILED');
+      assert.deepEqual(result.details.rows.map(r => r.status), Array(3).fill('NOT ATTEMPTED'));
+      if (evidence === 'native-no-process') {
+        assert.equal((await reloaded).status, 'loaded');
+        assert.deepEqual(kills, []);
+      } else {
+        assert.equal((await reloaded).status, 'pending');
+        assert.deepEqual(kills, ['SIGTERM', 'SIGKILL']);
+        child.emit('exit', null, 'SIGKILL');
+        assert.equal(h.runtime.list().status, 'loaded');
+      }
+    }
+  },
+  async reload_tracks_startup_before_init_and_distinguishes_failed_spawn() {
+    for (const missing of [false, true]) {
+      let h; let reload; let status; let exited = false; let failed = false; const frames = [];
+      const supervisor = createBulkSupervisor({ packageRoot: root, spawn(exe, argv, opts) {
+        const applying = opts.env.PI_BULK_ROLE === 'apply';
+        if (applying) {
+          reload = h.runtime.reload(); // reenter before the host receives a child handle
+          status = h.runtime.list().status;
+        }
+        const child = spawn(applying && missing ? path.join(root, 'synthetic-missing-worker-executable') : exe,
+          ['--require', path.join(root, 'tests/fixtures/pi-bulk-copy-preload.cjs'), ...argv], {
+            ...opts, env: { ...opts.env, FIXTURE_CASE: 'full', FIXTURE_FAMILY: 'v1' }, stdio: [...opts.stdio, 'pipe'],
+          });
+        child.stdio[4].resume();
+        if (applying) {
+          child.once('exit', () => { exited = true; });
+          child.once('error', () => { failed = child.pid === undefined; });
+          const write = child.stdin.write.bind(child.stdin);
+          child.stdin.write = bytes => { frames.push(JSON.parse(bytes).kind); return write(bytes); };
+        }
+        return child;
+      } });
+      h = harness({ supervisor, fixtureKind: 'copy', clock: { wallMs: Date.now, monoMs: () => performance.now() } });
+      const { details } = await h.execute('plan', { operation: 'copy_tree', sourcePageId: '410', targetParentId: '900', delayMs: 0 });
+      const result = await h.execute('apply', { planId: details.planId });
+      assert.equal(status, 'pending');
+      assert.equal((await reload).status, 'loaded');
+      assert.equal(exited, !missing);
+      assert.equal(failed, missing);
+      assert(!frames.includes('init_apply') && !frames.includes('permit'));
+      assert.deepEqual(result.details.rows.map(r => r.status), Array(4).fill('NOT ATTEMPTED'));
+    }
+  },
+  async reload_closes_unanswered_review_and_discards_unconsumed_plans() {
+    const open = deferred(); const never = deferred();
+    const h = harness({ showReview: async () => { open.resolve(); return never.promise; } });
+    const spare = await h.plan(); const id = await h.plan();
+    const apply = h.execute('apply', { planId: id });
+    await open.promise;
+    h.runtime.reload();
+    await rejects(() => apply, 'STALE_GENERATION');
+    await rejects(() => h.execute('apply', { planId: spare }), 'BULK_PLAN_NOT_FOUND');
+    assert.equal(h.calls.filter(c => c[0] === 'apply').length, 0);
+  },
+  async reload_after_first_recorded_row_blocks_the_next_permit() {
+    const h = harness(); let retired = false;
+    const wire = framed(h.clock, 'full', f => {
+      if (f.kind === 'recorded' && !retired) { retired = true; h.runtime.reload(); }
+    });
+    h.deps.supervisor.plan = wire.supervisor.plan; h.deps.supervisor.apply = wire.supervisor.apply;
+    const result = await h.execute('apply', { planId: await h.plan() });
+    assert.deepEqual(result.details.rows.map(r => r.status), ['TRASHED','NOT ATTEMPTED','NOT ATTEMPTED']);
+    assert.equal(wire.frames.filter(f => f.kind === 'permit').length, 1);
+  },
+  async actual_checked_saved_profile_in_both_fixed_workers_ignores_pending_grant_edits() {
+    const { writeFileSync } = require('node:fs');
+    const { createPiPermissionRuntime } = require('./lib/pi/permission-runtime');
+    const configPath = path.join(process.env.CONFLUENCE_CONFIG_DIR, 'config.json');
+    const save = grants => writeFileSync(configPath, JSON.stringify({ activeProfile: 'sandbox', profiles: { sandbox: {
+      domain: 'wiki.fixture.test', authType: 'bearer', token: 'inert-fixture-private-marker',
+      batchTrashDataCenter: { version: '7.13.8', apiBaseUrl: 'https://wiki.fixture.test/rest/api' }, piPermissions: grants,
+    } } }));
+    save({ ENG: ['bulk.trash'] });
+    const runtime = createPiPermissionRuntime();
+    const children = [];
+    const supervisor = createBulkSupervisor({ packageRoot: root, spawn(exe, argv, opts) {
+      const child = spawn(exe, ['--require', path.join(root, 'tests/fixtures/pi-bulk-child-preload.cjs'), ...argv], {
+        ...opts, env: { ...opts.env, FIXTURE_CASE: 'saved-file' }, stdio: [...opts.stdio, 'pipe'],
+      });
+      const record = { trace: '', control: '' }; children.push(record);
+      child.stdio[4].on('data', bytes => { record.trace += bytes; });
+      child.stdout.on('data', bytes => { record.control += bytes; });
+      return child;
+    } });
+    const h = harness({ runtime, env: process.env, supervisor, clock: { wallMs: Date.now, monoMs: () => performance.now() },
+      showReview: async (_ctx, plan) => {
+        const selectedIds = ['301','302','303']; return { selectedIds, typedPhrase: phraseFor(plan, deriveApproval(plan, selectedIds)) };
+      } });
+    const planned = await h.execute('plan', { operation: 'trash', pageIds: ['301','302','303'] });
+    save({ OPS: ['bulk.trash'] }); // only reload can consume the change
+    const result = await h.execute('apply', { planId: planned.details.planId });
+    assert.deepEqual(result.details.rows.map(r => r.status), ['TRASHED','TRASHED','TRASHED']);
+    assert(children.every(c => !c.control.includes('private-marker')));
+    runtime.reload();
+    await rejects(() => h.execute('plan', { operation: 'trash', pageIds: ['301','302','303'] }));
+    assert.equal(children.length, 3);
+    assert(children[2].trace.includes('/content/301'));
+    assert(!children[2].trace.includes('/child/page')); // wrong space even bars hierarchy
+  },
   async helper_import_does_not_add_to_public_inventory() {
     const { createConfluenceExtension } = await jiti.import(path.join(root, '.pi/extensions/confluence-cli.ts'));
-    for (const [env, count] of [[{}, 13], [{ CONFLUENCE_PI_WRITES: 'true', CONFLUENCE_PI_WRITE_SPACES: 'ENG' }, 31]]) {
+    for (const env of [{}, { CONFLUENCE_PI_WRITES: 'true', CONFLUENCE_PI_WRITE_SPACES: 'ENG' }]) {
       const registered = [];
-      createConfluenceExtension({ env })({ registerTool: tool => registered.push(tool.name) });
-      assert.equal(registered.length, count);
-      assert(!registered.includes('confluence_bulk_plan')); assert(!registered.includes('confluence_bulk_apply'));
+      const commands = [];
+      createConfluenceExtension({ env })({ registerTool: tool => registered.push(tool.name), registerCommand: name => commands.push(name) });
+      assert.equal(registered.length, 18);
+      assert(registered.includes('confluence_comment_create'));
+      assert(registered.includes('confluence_property_set'));
+      assert.deepEqual(commands, ['confluence-permissions']);
+      assert(registered.every(name => !/^(confluence_(?:bulk_|copy_tree|versions_purge|trash_pages))/.test(name)));
     }
   },
   async real_worker_roles_copy_snapshot_and_trash_results_no_config_or_network() {
@@ -527,7 +882,7 @@ const cases = {
         const child = spawn(exe, ['--require', path.join(root, 'tests/fixtures/pi-bulk-' + (kind === 'trash' ? 'child' : 'copy') + '-preload.cjs'), ...argv], { ...opts, env: { ...opts.env, FIXTURE_CASE: mode, FIXTURE_FAMILY: 'v1' }, stdio: [...opts.stdio, 'pipe'] });
         const rec = { role, trace: '', closed: false }; records.push(rec); child.stdio[4].on('data', b => { rec.trace += b; }); child.once('close', () => { rec.closed = true; }); return child;
       } });
-      const h = harness({ supervisor, clock: { wallMs: Date.now, monoMs: () => performance.now() }, showReview: async (_ctx, plan) => kind === 'trash' ? { selectedIds: ['301','302','303'], typedPhrase: phraseFor(plan, deriveApproval(plan, ['301','302','303'])) } : exact(plan) });
+      const h = harness({ supervisor, fixtureKind: kind, fixtureMode: mode, clock: { wallMs: Date.now, monoMs: () => performance.now() }, showReview: async (_ctx, plan) => kind === 'trash' ? { selectedIds: ['301','302','303'], typedPhrase: phraseFor(plan, deriveApproval(plan, ['301','302','303'])) } : exact(plan) });
       const args = kind === 'trash' ? { operation: 'trash', pageIds: ['301','302','303'] } : { operation: 'copy_tree', sourcePageId: '410', targetParentId: '900', delayMs: 0 };
       const planned = await h.execute('plan', args); const result = await h.execute('apply', { planId: planned.details.planId });
       assert.deepEqual(records.map(r => r.role), ['plan','apply']);
@@ -541,9 +896,17 @@ const cases = {
 
 for (const [name, run] of Object.entries(cases)) {
   test(name, () => {
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', setup + '\nawait (' + run.toString().replace(/^async /, 'async function ') + ')();'], {
-      env: process.env, encoding: 'utf8', timeout: 40000, maxBuffer: 1024 * 1024,
-    });
-    if (result.error || result.status !== 0) throw Error(`${result.error || ''}\n${result.stdout}\n${result.stderr}`);
+    const home = mkdtempSync(hostPath.join(tmpdir(), 'pi-bulk-inert-home-'));
+    try {
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', setup + '\nawait (' + run.toString().replace(/^async /, 'async function ') + ')();'], {
+        env: { PATH: process.env.PATH, PI_TUI_PACKAGE_DIR: process.env.PI_TUI_PACKAGE_DIR, PI_OFFLINE: '1',
+          JITI_FS_CACHE: '0', HOME: home, USERPROFILE: home, TMPDIR: home, XDG_CONFIG_HOME: home,
+          PI_CODING_AGENT_DIR: home, CONFLUENCE_CONFIG_DIR: home, CONFLUENCE_KEYCHAIN: 'off', NETRC: hostPath.join(home, 'no-netrc') },
+        encoding: 'utf8', timeout: 40000, maxBuffer: 1024 * 1024,
+      });
+      if (result.error || result.status !== 0) throw Error(`${result.error || ''}\n${result.stdout}\n${result.stderr}`);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   }, 45000);
 }

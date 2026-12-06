@@ -74,8 +74,8 @@ async function connection(f, role = 'plan', capabilities = [f.capability]) {
     purgeCapabilities: capabilities,
     window: role === 'apply' ? startWindow(f.clock, { issuedAt: 1000, expiresAt: 301000, startCutoffWallMs: 121000 }) : undefined,
     env: { CONFLUENCE_PI_WRITES: 'true', CONFLUENCE_PI_WRITE_SPACES: 'ENG' },
-    loadConfig: (_, { onResolvedProfile }) => { onResolvedProfile({ source: 'profile', profileName: 'inert-fixture' });
-      return { domain: 'fixture.invalid', authType: 'bearer', token: 'inert-fixture-secret', batchTrashDataCenter: { version: '7.13.8' } }; },
+    loadConnection: () => ({ profileName: 'inert-fixture', readOnly: false,
+      config: { domain: 'fixture.invalid', authType: 'bearer', token: 'inert-fixture-secret', batchTrashDataCenter: { version: '7.13.8' } } }),
     createClient: config => {
       const client = new ConfluenceClient(config);
       client.client.defaults.adapter = async () => { throw new Error('No HTTP transport permitted, including server-information'); };

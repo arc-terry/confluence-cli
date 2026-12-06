@@ -2,9 +2,10 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Type, type Static } from 'typebox';
 import { realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { normalizePlanInput, normalizePolicy, parseApplyInput, deriveApproval, phraseFor, publicPlan } from '../../../lib/pi/bulk/contract.js';
+import { normalizePlanInput, normalizePolicy, getBulkAction, parseApplyInput, deriveApproval, phraseFor, publicPlan } from '../../../lib/pi/bulk/contract.js';
 import { createBulkStore } from '../../../lib/pi/bulk/store.js';
-import { assertWriteEnabled, withConfirmation } from '../../../lib/pi/write-authorization.js';
+import { readWriteConfig, withConfirmation } from '../../../lib/pi/write-authorization.js';
+import { bindPiPermissionBulk, onPiPermissionReload, type createPiPermissionRuntime } from '../../../lib/pi/permission-runtime.js';
 import { showBulkReview } from './bulk-review.ts';
 import { bulkToolResult, renderBulkResult, safeBulkText } from './bulk-render.ts';
 
@@ -13,9 +14,11 @@ type Plan = Parameters<typeof deriveApproval>[0];
 type Approved = ReturnType<typeof deriveApproval>;
 type Policy = ReturnType<typeof normalizePolicy>;
 type Progress = { phase: string; index?: number; count: number; total: number; attempt?: number; elapsedMs: number; final?: boolean };
-type RunOptions = { projectRoot: string; env: NodeJS.ProcessEnv; signal: AbortSignal };
-/** Modeled process boundary only. Effective config/auth is owned by the role workers. */
+type Permission = ReturnType<typeof bindPiPermissionBulk>;
+type RunOptions = { projectRoot: string; env: NodeJS.ProcessEnv; signal: AbortSignal; permission: Permission };
+/** Private assembly: the runtime signs checked effective connection evidence; workers resolve and own their actual clients. */
 export type BulkToolDependencies = {
+  runtime: ReturnType<typeof createPiPermissionRuntime>;
   env: NodeJS.ProcessEnv;
   packageRoot: string;
   clock?: Clock;
@@ -29,6 +32,7 @@ export type BulkToolDependencies = {
   showReview?: typeof showBulkReview;
 };
 const failure = (code: string) => Object.assign(new Error(`Bulk operation stopped (${code}).`), { code });
+const abortFailure = (signal: AbortSignal) => failure(signal.reason?.code === 'STALE_GENERATION' ? 'STALE_GENERATION' : 'ABORTED');
 const id = () => Type.String({ pattern: '^[1-9][0-9]{0,31}$' });
 // Works under both Unicode JSON Schema regexes and code-unit validators:
 // permit scalar values/valid pairs, never a lone UTF-16 surrogate.
@@ -60,16 +64,24 @@ export function registerBulkTools(pi: ExtensionAPI, deps: BulkToolDependencies):
   const store = createBulkStore({ clock, randomId: deps.randomId ?? randomUUID });
   const review = deps.showReview ?? showBulkReview;
   const work = new Set<AbortController>();
+  const beforeDispatch = new Set<AbortController>();
   let generation = 0;
   let activeApply = false;
   const clear = () => {
     generation++;
     store.clear();
-    const pending = [...work]; work.clear();
+    const pending = [...work]; work.clear(); beforeDispatch.clear();
     for (const controller of pending) controller.abort();
   };
   pi.on('session_tree', clear);
   pi.on('session_shutdown', clear);
+  onPiPermissionReload(deps.runtime, () => {
+    store.clear();
+    for (const controller of beforeDispatch) controller.abort(failure('STALE_GENERATION'));
+    beforeDispatch.clear();
+    // Dispatched runs retire through the supervisor, not an AbortSignal:
+    // allowed same-connection readback can still contribute evidence.
+  });
 
   function owner(ctx: ExtensionContext) {
     let projectRoot: string;
@@ -78,31 +90,40 @@ export function registerBulkTools(pi: ExtensionAPI, deps: BulkToolDependencies):
     if (typeof sessionId !== 'string' || !sessionId.trim()) throw failure('INVALID_ARGUMENT');
     return { sessionId, projectRoot };
   }
-  function policy() {
-    const { spaces, limits } = assertWriteEnabled(deps.env);
-    return normalizePolicy({ spaces: [...spaces], limits });
+  function policy(permission: Permission) {
+    if (/^(?:1|true|yes|on)$/i.test(deps.env.CONFLUENCE_READ_ONLY?.trim() ?? '')) throw failure('READ_ONLY');
+    const { limits, limitsValid } = readWriteConfig(deps.env);
+    if (!limitsValid) throw failure('INVALID_LIMITS');
+    const bound = normalizePolicy({ spaces: [...permission.spaces], limits });
+    permission.assertSafe(bound);
+    return bound;
   }
-  function assertPolicy(expected: Policy) {
-    if (JSON.stringify(policy()) !== JSON.stringify(expected)) throw failure('POLICY_CHANGED');
+  function assertPolicy(permission: Permission, expected: Policy, keys: string[]) {
+    permission.assertCurrent();
+    if (JSON.stringify(policy(permission)) !== JSON.stringify(expected)) throw failure('POLICY_CHANGED');
+    permission.assertSpaces(keys);
   }
   function start(signal?: AbortSignal) {
     const controller = new AbortController(); const issuedGeneration = generation;
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
-    work.add(controller);
+    work.add(controller); beforeDispatch.add(controller);
     return {
       signal: controller.signal,
-      check() { if (controller.signal.aborted || generation !== issuedGeneration) throw failure('ABORTED'); },
-      dispose() { signal?.removeEventListener('abort', abort); work.delete(controller); },
+      check() {
+        if (controller.signal.aborted || generation !== issuedGeneration) throw abortFailure(controller.signal);
+      },
+      dispatch() { beforeDispatch.delete(controller); },
+      dispose() { signal?.removeEventListener('abort', abort); work.delete(controller); beforeDispatch.delete(controller); },
     };
   }
   // Race review against cancellation even if an injected UI ignores its signal.
   async function abortable<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T> {
-    if (signal.aborted) throw failure('ABORTED');
+    if (signal.aborted) throw abortFailure(signal);
     let abort: () => void = () => {};
     const stopped = new Promise<never>((_resolve, reject) => {
-      abort = () => reject(failure('ABORTED'));
+      abort = () => reject(abortFailure(signal));
       signal.addEventListener('abort', abort, { once: true });
     });
     try { return await Promise.race([stopped, action()]); }
@@ -126,16 +147,38 @@ export function registerBulkTools(pi: ExtensionAPI, deps: BulkToolDependencies):
     prepareArguments(raw) { normalizePlanInput(raw); return raw as Static<typeof planSchema>; },
     async execute(_id, input, signal, _onUpdate, ctx) {
       const normalized = normalizePlanInput(input);
-      const boundOwner = owner(ctx); const boundPolicy = policy(); const run = start(signal);
+      const action = getBulkAction(normalized);
+      if (action === 'bulk.purge_versions') throw failure('UNSUPPORTED_PURGE_IDENTITY');
+      const view = deps.runtime.list();
+      if (view.status !== 'loaded') throw failure('NOT_ALLOWED');
+      const permission = bindPiPermissionBulk(deps.runtime, view.generation, action);
+      permission.assertSafe(normalized);
+      const boundOwner = owner(ctx); const boundPolicy = policy(permission); const run = start(signal);
       try {
         run.check();
-        const draft = await deps.supervisor.plan({ normalized, policy: boundPolicy, projectRoot: boundOwner.projectRoot, env: deps.env, signal: run.signal });
-        run.check(); assertPolicy(boundPolicy);
+        const draft = await deps.supervisor.plan({ normalized, policy: boundPolicy, permission,
+          projectRoot: boundOwner.projectRoot, env: deps.env, signal: run.signal });
+        run.check();
+        assertPolicy(permission, boundPolicy, draft.scope.spaces.map(space => space.key));
+        permission.assertSafe(draft);
         const current = owner(ctx);
         if (current.sessionId !== boundOwner.sessionId || current.projectRoot !== boundOwner.projectRoot) throw failure('OWNER_CHANGED');
-        const plan = store.issue(boundOwner, normalized, draft, boundPolicy);
-        const details = publicPlan(plan);
-        return { content: [{ type: 'text', text: `UNTRUSTED external labels. No writes made. Apply opens human review.\n${consequences[normalized.operation as keyof typeof consequences]}\nOptions: ${safeBulkText(JSON.stringify(normalized))}\n${safeBulkText(JSON.stringify(details))}` }], details };
+        function presentation(plan: Plan) {
+          const details = publicPlan(plan);
+          return { content: [{ type: 'text' as const, text: `UNTRUSTED external labels. No writes made. Apply opens human review.\n${consequences[normalized.operation as keyof typeof consequences]}\nOptions: ${safeBulkText(JSON.stringify(normalized))}\n${safeBulkText(JSON.stringify(details))}` }], details };
+        }
+        const plan = store.issue(boundOwner, normalized, draft, boundPolicy, permission, (sealed: Plan) => {
+          // Check outward bytes after label cleanup, before making the ID
+          // usable. The ledger uses the same projected titles; the mandatory
+          // review renders the private snapshot with its own text sanitizer.
+          permission.assertSafe(presentation(sealed));
+          permission.assertSafe({ labels: sealed.draft.rows.flatMap(row => ['title' in row ? safeBulkText(row.title) : '',
+            'newTitle' in row ? safeBulkText(row.newTitle) : '']),
+            instance: safeBulkText(sealed.draft.scope.instanceLabel),
+            options: Object.values(sealed.normalized).map(value => safeBulkText(Array.isArray(value) ? value.join(', ') : value)) });
+          run.check(); permission.assertCurrent();
+        });
+        return presentation(plan);
       } finally { run.dispose(); }
     },
   });
@@ -149,7 +192,9 @@ export function registerBulkTools(pi: ExtensionAPI, deps: BulkToolDependencies):
       const planId = parseApplyInput(input);
       const boundOwner = owner(ctx);
       // Synchronous and atomic, before busy/runtime/UI checks or any await.
-      const { plan, startDeadlineMonoMs, observedAt } = store.take(boundOwner, planId);
+      const { plan, permission, startDeadlineMonoMs, observedAt } = store.take(boundOwner, planId);
+      if (plan.normalized.operation === 'purge_versions') throw failure('UNSUPPORTED_PURGE_IDENTITY');
+      if (!permission) throw failure('NOT_ALLOWED');
       if (activeApply) throw failure('BULK_APPLY_BUSY');
       activeApply = true;
       const run = start(signal);
@@ -173,7 +218,7 @@ export function registerBulkTools(pi: ExtensionAPI, deps: BulkToolDependencies):
       // Pi's compositor. An invalid/expired observation keeps review disabled.
       const reviewClock = { wallMs() { observeStart(); return clockFault ? plan.expiresAt : lastWall; } };
       function assertPermit() {
-        run.check(); assertPolicy(plan.policy);
+        run.check(); assertPolicy(permission, plan.policy, plan.draft.scope.spaces.map(space => space.key));
         const current = owner(ctx);
         if (current.sessionId !== boundOwner.sessionId || current.projectRoot !== boundOwner.projectRoot) throw failure('OWNER_CHANGED');
       }
@@ -189,7 +234,8 @@ export function registerBulkTools(pi: ExtensionAPI, deps: BulkToolDependencies):
           return derived;
         });
         checkStart(); assertPermit();
-        const result = await deps.supervisor.apply({ plan, approved, startDeadlineMonoMs,
+        run.dispatch();
+        const result = await deps.supervisor.apply({ plan, approved, permission, startDeadlineMonoMs,
           startClockFloor: { wallMs: lastWall, monoMs: lastMono },
           projectRoot: boundOwner.projectRoot, env: deps.env, signal: run.signal, assertPermit,
           onProgress(sample) {

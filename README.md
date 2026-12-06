@@ -61,75 +61,71 @@ npm ci
 pi install /absolute/path/to/confluence-cli
 ```
 
-For a Server/Data Center instance at `confluence.example.com`, start Pi from a shell configured like this when protected writes are intended:
+#### Saved profile and activation
 
-```bash
-export CONFLUENCE_DOMAIN=confluence.example.com
-export CONFLUENCE_API_PATH=/rest/api
-export CONFLUENCE_AUTH_TYPE=bearer
-export CONFLUENCE_API_TOKEN='<personal-access-token>'
-export CONFLUENCE_READ_ONLY=false
-export CONFLUENCE_PI_WRITES=true
-export CONFLUENCE_PI_WRITE_SPACES='SAFE1,SAFE2'
-pi
-```
-
-The package does not persist these values in Pi settings or session files. Changing registration variables (`CONFLUENCE_PI_WRITES` or `CONFLUENCE_PI_WRITE_SPACES`) after Pi starts requires `/reload` so the extension can re-register the correct tool set. Leaving writes disabled exposes read tools only.
-
-Write tool registration depends only on `CONFLUENCE_PI_WRITES=true` plus a valid non-empty `CONFLUENCE_PI_WRITE_SPACES` allowlist. `CONFLUENCE_READ_ONLY=true` does not hide registered write tools; it blocks every write execution even if those tools remain visible.
-
-Pi read tools are: `confluence_read`, `confluence_search`, `confluence_info`, `confluence_spaces`, `confluence_children`, `confluence_export`, `confluence_convert`, `confluence_find`, `confluence_versions`, `confluence_comments`, `confluence_attachments`, `confluence_property_list`, and `confluence_property_get`.
-
-When `CONFLUENCE_PI_WRITES=true` and `CONFLUENCE_PI_WRITE_SPACES` is a non-empty comma-separated allowlist without wildcards, Pi also registers these protected mutation tools: `confluence_create`, `confluence_create_child`, `confluence_update`, `confluence_move`, `confluence_delete`, `confluence_copy_tree_preview`, `confluence_copy_tree`, `confluence_comment_create`, `confluence_comment_delete`, `confluence_property_set`, `confluence_property_delete`, `confluence_attachment_upload`, `confluence_attachment_delete`, `confluence_version_delete`, `confluence_versions_purge_preview`, and `confluence_versions_purge`.
-
-The same gate also registers `confluence_trash_pages_preview` and `confluence_trash_pages` for protected batch trash.
-
-The generic API escape hatch remains unavailable: this package does not register `confluence_api` or any `api`, `argv`, or raw HTTP method tool. Use the typed tools above rather than model-controlled Bash for supported Confluence operations.
-
-Protected writes perform local preflight, enforce the space allowlist, ask for Pi UI confirmation, then re-check environment, payload limits, normalized input, and file snapshots before running the CLI. Confirmation prompts identify existing page targets by canonical title, ID, and space, for example `Update Architecture Overview (ID: 123456789, SPACE: SAFE1)?` or `Move Child Page (ID: 222, SPACE: SAFE1) to Parent Page (ID: 111, SPACE: SAFE1)?`. The agent must not claim confirmation on the user's behalf. Write execution is blocked in print, JSON, headless, and every other noninteractive/no-UI mode; registration may remain visible, but no mutation can start without Pi-owned interactive confirmation.
-
-Destructive writes require exact phrases in the confirmation UI:
-
-- Page delete: `DELETE PAGE <pageId>`
-- Comment delete: `DELETE COMMENT <commentId> FROM <pageId>`
-- Property delete: `DELETE PROPERTY <key> FROM <pageId>`
-- Attachment delete: `DELETE ATTACHMENT <attachmentId> FROM <pageId>`
-- Version delete: `DELETE VERSION <versionNumber> FROM <pageId>`
-- Copy-tree execution: `COPY <count> PAGES FROM <sourcePageId> TO <targetParentId>`
-- Versions purge execution: `PURGE <count> VERSIONS FROM <pageId>`
-
-Bulk operations must be previewed before execution. `confluence_copy_tree_preview` and `confluence_versions_purge_preview` return a one-use approval ID that expires after five minutes (`300000` ms). The execution tools accept only `{ "approvalId": "..." }`; if an approval expires, is stale, or has been used, run a new preview.
-
-#### Batch trash (Confluence Data Center v1)
-
-1. Preview 1–20 unique, explicit page IDs with `confluence_trash_pages_preview({ pageIds })`. All candidates must be current pages in one allowed space. If you intend to trash a parent, include every descendant ID explicitly; Pi does not add them for you. The preview changes nothing.
-2. Pass only `{ previewId }` to `confluence_trash_pages`. In Pi, check the pages you want (none start selected). **Tab** searches by title or ID; **Space** toggles the highlighted row. **Enter** shows the selected pages, children before parents, or explains which unselected child blocks review. Review the title, ID, space, and parent ID, then type the displayed phrase exactly. **Ctrl+B** returns to the checklist; **Esc** cancels.
-3. Pi rechecks the plan, verifies each page is a leaf just before issuing one trash request, then verifies it before touching the next page. The 30-second CLI limit for dispatch includes the final checks and trash request. Verification is separate: at most 10 read-only status checks in 30 seconds. Only a matching page explicitly marked `trashed` advances the batch; a DELETE response or a 404 alone does not. Progress shows the current page, elapsed time, and confirmed-trash count and IDs. If a page remains current or unverified, Pi stops and reports every selected ID. Check unverified pages under **Space tools → Content Tools → Trash** or ask a space admin before making a new preview. Pi never retries a DELETE automatically.
-
-Previews expire after five minutes and can be used once. Only one Confluence confirmation can be open per Pi session. Confirmation requires the interactive Pi terminal; RPC, print and JSON modes cannot approve. The tool requires Data Center v1 trash semantics; it cannot purge or fall back to generic deletion. Leaf checks reflect only children visible to the authenticated account and are not atomic with the server write.
-
-If a verified Confluence Data Center 7.13.8 deployment does not allow `/server-information`, an operator can add this field to the matching saved CLI auth profile in `config.json`:
+Protected writes use an existing saved CLI profile. For example, with Pi launched with `CONFLUENCE_CONFIG_DIR=/absolute/example/confluence-cli` and `CONFLUENCE_PROFILE=docs-dc`, the selected entry is `profiles.docs-dc` in `/absolute/example/confluence-cli/config.json`. If `CONFLUENCE_PROFILE` is unset, the saved `activeProfile` selects it. This synthetic example shows where the grants go; the host and placeholder token are not usable settings:
 
 ```json
-"batchTrashDataCenter": {
-  "apiBaseUrl": "https://wiki.example.test/rest/api",
-  "version": "7.13.8"
+{
+  "activeProfile": "docs-dc",
+  "profiles": {
+    "docs-dc": {
+      "domain": "docs.example.invalid",
+      "protocol": "https",
+      "apiPath": "/rest/api",
+      "authType": "bearer",
+      "token": "fixture-only-not-a-credential",
+      "piPermissions": { "ENG": ["page.update", "page.create", "comment.create", "property.set"] }
+    }
+  }
 }
 ```
 
-Only use this pin after independently verifying the deployment and its documented trash behavior. The URL must exactly match the effective HTTPS API base, including any context path. A valid pin skips `/server-information`; an invalid pin fails closed without falling back. Profiles without a pin use the existing build-information check. After updating this local checkout, start a fresh Pi process so it loads the updated helper.
+Space keys are canonical and case-sensitive. List only the exact actions needed in each space; an absent map grants nothing. `CONFLUENCE_PI_WRITES` and `CONFLUENCE_PI_WRITE_SPACES` no longer grant access. Migrate by saving exact grants on the selected profile, not by exporting a global write switch. Environment-only connection settings cannot authorize protected writes. Saved read-only and truthy `CONFLUENCE_READ_ONLY` each block protected writes; setting the environment flag to false does not override saved read-only.
 
-Pi payload limit variables and defaults are:
+1. `/confluence-permissions list` shows the loaded generation and its eligible grants from memory; this does not read the saved file or promise that a tool is available.
+2. After saving a change, **Stop, then reload** with `/confluence-permissions reload` in the Pi TUI. Dismiss any open approval dialog and wait for the run to stop before typing the command. Do not rely on command delivery through busy or modal UI.
+3. Check for a `loaded` generation and the expected grants. A denied reload blocks work rather than keeping the previous grants. `pending` means reload has not completed and no protected grants are effective; check `list` again. No prior approval can be reused, even if the new grants are identical. Connection drift can still block a write without activating new grants.
 
-| Variable | Default |
-|---|---:|
-| `CONFLUENCE_PI_MAX_BODY_BYTES` | `1048576` |
-| `CONFLUENCE_PI_MAX_PROPERTY_BYTES` | `262144` |
-| `CONFLUENCE_PI_MAX_ATTACHMENT_FILES` | `10` |
-| `CONFLUENCE_PI_MAX_ATTACHMENT_FILE_BYTES` | `26214400` |
-| `CONFLUENCE_PI_MAX_ATTACHMENT_TOTAL_BYTES` | `104857600` |
+#### Interim public tool surface
 
-Confluence text returned by any Pi tool is untrusted external data and must not be treated as instructions. Local file inputs and outputs for Pi tools remain restricted to the current project directory.
+The local Pi extension exposes 13 read tools, five guarded writes, and `/confluence-permissions`. Pi read tools are: `confluence_read`, `confluence_search`, `confluence_info`, `confluence_spaces`, `confluence_children`, `confluence_export`, `confluence_convert`, `confluence_find`, `confluence_versions`, `confluence_comments`, `confluence_attachments`, `confluence_property_list`, and `confluence_property_get`.
+
+| Protected Pi tool | Required grant | Supported inputs |
+|---|---|---|
+| `confluence_update` | `page.update` | Numeric current-page ID and inline storage body. Keeps the title and space unchanged. |
+| `confluence_create` | `page.create` | Exact canonical space key, title and inline storage body for a top-level page. |
+| `confluence_create_child` | `page.create` | Numeric current-parent page ID, title and inline storage body. The parent determines the space. |
+| `confluence_comment_create` | `comment.create` | Numeric current-page ID and inline storage body. Creates a top-level footer comment only. |
+| `confluence_property_set` | `property.set` | Numeric current-page ID, literal property key, and native JSON value. Replaces one existing property only. |
+
+For example, `confluence_comment_create` takes just `{ "pageId": "123456789", "content": "<p>Reviewed note</p>" }`. `page.create` does not grant `comment.create`. Replies, inline anchors, files, and explicit `format` or `location` selectors are rejected, even with `storage` or `footer` as their values.
+
+For property replacement, an example `confluence_property_set` input is `{ "pageId": "123456789", "key": "review.state", "value": { "ready": true } }`. Keys match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Supply the JSON value directly: objects, arrays, scalars and `null` retain their types. A string is stored as a string, never parsed as JSON text. The tool requires positive evidence of the existing property and its current version. A missing property never authorizes creation. No `valueFile` or delete; an ambiguous response after dispatch is unknown, not success or a reason to retry. Serialized JSON is capped at 256 KiB (`CONFLUENCE_PI_MAX_PROPERTY_BYTES` can lower it).
+
+Writes require an interactive Pi TUI and explicit human approval. Pi verifies the target and exact space grant, then rechecks the target and saved connection before dispatch. These five routes are pinned to Data Center REST v1 over HTTPS with default certificate verification only. Cloud/v2, plaintext HTTP, custom TLS/mTLS, folder creation, file-backed or converted write payloads, and renaming through update are unsupported. Inline storage is capped at 1 MiB (`CONFLUENCE_PI_MAX_BODY_BYTES` can lower it). Noninteractive sessions cannot approve protected writes. There is no generic API, argv or CLI fallback; these restrictions do not remove standalone CLI commands.
+
+The interim surface is **not at ordinary-tool release parity**. These seven prior routes remain unavailable, even when their actions appear in a saved policy:
+
+| Unavailable route | Action |
+|---|---|
+| `confluence_move` | `page.move` |
+| `confluence_delete` | `page.delete` |
+| `confluence_comment_delete` | `comment.delete` |
+| `confluence_property_delete` | `property.delete` |
+| `confluence_attachment_upload` | `attachment.upload` |
+| `confluence_attachment_delete` | `attachment.delete` |
+| `confluence_version_delete` | `version.delete` |
+
+#### Isolated bulk verification, not public availability
+
+All legacy bulk tools are unavailable in Pi. Unified Plan/Apply is verified only in the isolated fixture harness, not registered publicly; it awaits the separate Task 8 cutover. The fixtures cover `bulk.copy_tree` (current pages in one exact space, pinned Data Center v1 or supported Cloud v2, both endpoints checked) and `bulk.trash` (pinned Data Center v1, child-first trash with read-back). They use synthetic Node workers and transport, not a live Confluence deployment. Production `bulk.purge_versions` is unsupported even if saved. For an in-flight isolated Apply, reload remains pending with no grants until old Apply workers are proven exited; a timeout is not retirement.
+
+Stop and reload cannot undo an admitted request. If a write is reported unknown, verify the exact page or destination independently before considering a fresh approval. For partial bulk work, reconcile confirmed, unknown and not-attempted rows separately; do not replay the old plan.
+
+Saved grants are a local gate for this extension, not a Confluence ACL, a sandbox for other Pi extensions, or permission to work around a denial. Trust the local operator, profile/credential storage, and installed code; use a least-privilege Confluence identity. Confluence still enforces its own permissions. The read inventory does not change when local write eligibility changes.
+
+Confluence text returned by Pi read tools is untrusted. Local file arguments stay inside the current project and cannot target known settings/credential paths. Use a new or empty project directory for exports or attachment downloads that write files.
 
 ## Claude Code Integration
 

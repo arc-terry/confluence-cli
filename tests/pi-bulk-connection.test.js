@@ -18,7 +18,7 @@ function setup({ profile = 'a', token = 'synthetic-marker', cert = 'a', role = '
     return response;
   });
   const promise = openConnection({ role, env, policy, clock, window, scopeKey: key, signal: ac.signal,
-    loadConfig: (_, { onResolvedProfile }) => { onResolvedProfile({ source: 'profile', profileName: profile }); return { domain: 'wiki.test', authType: 'bearer', token, batchTrashDataCenter: pin }; },
+    loadConnection: () => ({ profileName: profile, readOnly: false, config: { domain: 'wiki.test', authType: 'bearer', token, batchTrashDataCenter: pin } }),
     createClient: conf => { client = new ConfluenceClient(conf); client.client.defaults.adapter = adapter;
       client.client.defaults.httpsAgent = new Agent({ cert: Buffer.from(`inert-certificate-${cert}`), key: Buffer.from('fake-key') }); return client; } });
   return { promise, client: () => client, adapter, ac, window, clock, advance: (w, m) => { wall = w; mono = m; } };
@@ -98,6 +98,19 @@ test('one matching permit cannot issue a second DELETE for a previously permitte
   expect(() => c.bindMutation({ ...permit(), seq: 4 }, { pageId: '303', deadline: 500 })).toThrow();
   expect(f.adapter).toHaveBeenCalledTimes(1);
 });
+test.each([
+  ['method', request => { request.method = 'put'; }],
+  ['target', request => { request.url = '/content/301'; }],
+  ['status', request => { request.params = { status: 'trashed' }; }],
+  ['origin', request => { request.baseURL = 'https://other.invalid/rest/api'; }],
+])('trash permit refuses an incompatible final %s without transport', async (_label, change) => {
+  const f = setup(); const c = await f.promise;
+  const acquire = f.client().gate.acquire.bind(f.client().gate);
+  f.client().gate.acquire = async request => { await acquire(request); change(request); };
+  expect(await c.bindMutation(permit(), { pageId: '303', deadline: 500 })()).toEqual({ sent: false, reason: 'ADAPTER_REFUSED' });
+  expect(f.adapter).not.toHaveBeenCalled();
+});
+
 test('one matching permit refuses mismatched effective auth at the adapter', async () => {
   const f = setup(); const c = await f.promise;
   f.client().client.defaults.headers.Authorization = 'Bearer other-fixture-credential';
@@ -126,7 +139,7 @@ function workerExample() {
 
 test.each(['wrongRun','wrongRole','badInput','badPolicy','wrongDigest','duplicate'])('reject %s before config or HTTP', async mode => {
   const { runPlanWorker, runApplyWorker } = require('../lib/pi/bulk/worker-loop');
-  const input = new PassThrough(); const output = new PassThrough(); const frames = []; const loadConfig = jest.fn();
+  const input = new PassThrough(); const output = new PassThrough(); const frames = []; const loadConnection = jest.fn();
   const applying = mode === 'wrongDigest'; const role = applying ? 'apply' : 'plan';
   output.on('data', b => {
     const frame = JSON.parse(b); frames.push(frame.kind);
@@ -142,8 +155,8 @@ test.each(['wrongRun','wrongRole','badInput','badPolicy','wrongDigest','duplicat
   });
   const workerEnv = { ...env, ...(mode === 'badPolicy' ? { CONFLUENCE_PI_WRITE_SPACES: 'BAD SPACE,ENG' } : {}),
     PI_BULK_ROLE: role, PI_BULK_SCOPE_KEY: key, PI_BULK_RUN_ID: 'fixture' };
-  await (applying ? runApplyWorker : runPlanWorker)({ input, output, env: workerEnv }, { loadConfig }).catch(() => {});
-  expect(loadConfig).not.toHaveBeenCalled(); expect(frames[0]).toBe('hello'); expect(frames).not.toContain('configured');
+  await (applying ? runApplyWorker : runPlanWorker)({ input, output, env: workerEnv }, { loadConnection }).catch(() => {});
+  expect(loadConnection).not.toHaveBeenCalled(); expect(frames[0]).toBe('hello'); expect(frames).not.toContain('configured');
 });
 
 test.each(['success', 'wrong intent', 'abort before permit', 'permit then abort', 'abort after dispatch', 'wrong acknowledgement', 'ack EOF'])('worker permit exchange: %s', async mode => {
